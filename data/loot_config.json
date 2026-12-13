@@ -1,0 +1,146 @@
+{
+  "hound_trigger_value": 2000,
+  "hound_speed": 3.4,
+  "hound_max_hits": 3,
+  "hound_stun_ms": 5000,
+  "rarities": {
+    "common": {
+      "label": "Common",
+      "color": [235, 235, 235]
+    },
+    "uncommon": {
+      "label": "Uncommon",
+      "color": [90, 225, 110]
+    },
+    "rare": {
+      "label": "Rare",
+      "color": [80, 175, 255]
+    },
+    "epic": {
+      "label": "Epic",
+      "color": [195, 105, 255]
+    },
+    "legendary": {
+      "label": "Legendary",
+      "color": [255, 200, 45]
+    },
+    "mythic": {
+      "label": "Mythic",
+      "color": [255, 70, 70]
+    }
+  },
+  "items": [
+    {
+      "id": "rusty_coin",
+      "name": "Rusty Coin",
+      "rarity": "common",
+      "value": 50
+    },
+    {
+      "id": "brick_chip",
+      "name": "Brick Chip",
+      "rarity": "common",
+      "value": 80
+    },
+    {
+      "id": "herb_mushroom",
+      "name": "Herb Mushroom",
+      "rarity": "uncommon",
+      "value": 150
+    },
+    {
+      "id": "pipe_wrench",
+      "name": "Pipe Wrench",
+      "rarity": "uncommon",
+      "value": 220
+    },
+    {
+      "id": "sapphire_brick",
+      "name": "Sapphire Brick",
+      "rarity": "rare",
+      "value": 400
+    },
+    {
+      "id": "silver_shell",
+      "name": "Silver Shell",
+      "rarity": "rare",
+      "value": 520
+    },
+    {
+      "id": "koopa_gold_tooth",
+      "name": "Koopa Gold Tooth",
+      "rarity": "epic",
+      "value": 850
+    },
+    {
+      "id": "ember_ruby",
+      "name": "Ember Ruby",
+      "rarity": "epic",
+      "value": 1000
+    },
+    {
+      "id": "star_shard",
+      "name": "Star Shard",
+      "rarity": "legendary",
+      "value": 1600
+    },
+    {
+      "id": "golden_mushroom",
+      "name": "Golden Mushroom",
+      "rarity": "legendary",
+      "value": 2000
+    },
+    {
+      "id": "princess_crown",
+      "name": "Princess Crown",
+      "rarity": "mythic",
+      "value": 3500
+    },
+    {
+      "id": "royal_scepter",
+      "name": "Royal Scepter",
+      "rarity": "mythic",
+      "value": 5000
+    }
+  ],
+  "drop_weights": {
+    "brick": {
+      "rusty_coin": 34,
+      "brick_chip": 28,
+      "herb_mushroom": 18,
+      "pipe_wrench": 10,
+      "sapphire_brick": 6,
+      "koopa_gold_tooth": 3,
+      "star_shard": 1
+    },
+    "coin_box": {
+      "herb_mushroom": 20,
+      "pipe_wrench": 18,
+      "sapphire_brick": 24,
+      "silver_shell": 16,
+      "koopa_gold_tooth": 12,
+      "ember_ruby": 5,
+      "star_shard": 4,
+      "princess_crown": 1
+    },
+    "enemy_low": {
+      "rusty_coin": 28,
+      "brick_chip": 20,
+      "herb_mushroom": 24,
+      "pipe_wrench": 14,
+      "sapphire_brick": 9,
+      "silver_shell": 4,
+      "koopa_gold_tooth": 1
+    },
+    "enemy_high": {
+      "sapphire_brick": 14,
+      "silver_shell": 16,
+      "koopa_gold_tooth": 22,
+      "ember_ruby": 18,
+      "star_shard": 14,
+      "golden_mushroom": 9,
+      "princess_crown": 5,
+      "royal_scepter": 2
+    }
+  }
+}
