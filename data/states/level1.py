@@ -22,6 +22,9 @@ from .. components.loot import LootManager, LootItem, FloatingText
 from .. components.extraction import ExtractionManager
 from .. components.loot_hud import LootHUD
 from .. components.hound import Hound
+from .. components.portal import Portal
+from .. level_configs import STAGE_ORDER, get_level_config, get_next_level
+from .. level_renderer import render_level_background
 
 
 SAVE_KEY_SLOTS = {
@@ -47,9 +50,35 @@ class Level1(tools._State):
         """Called when the State object is created"""
         self.game_info = persist
         self.persist = self.game_info
+        self.current_time = current_time
         self.game_info[c.CURRENT_TIME] = current_time
         self.game_info[c.LEVEL_STATE] = c.NOT_FROZEN
         self.game_info[c.MARIO_DEAD] = False
+        self.level_cfg = get_level_config(self.game_info.get("current_level", "1-1"))
+        self.current_level = self.level_cfg["id"]
+        self.game_info["current_level"] = self.current_level
+
+        if self.is_extraction_mode():
+            raw_seq = self.game_info.get("level_sequence")
+            if isinstance(raw_seq, list) and len(raw_seq) >= 1 and all(isinstance(s, str) for s in raw_seq):
+                self.level_sequence = list(raw_seq)
+            else:
+                self.level_sequence = list(STAGE_ORDER)
+            self.stage_index = max(0, min(len(self.level_sequence) - 1, int(self.game_info.get("stage_index", 0))))
+            self.level_cfg = get_level_config(self.level_sequence[self.stage_index])
+            self.current_level = self.level_cfg["id"]
+            self.game_info["level_sequence"] = list(self.level_sequence)
+            self.game_info["stage_index"] = self.stage_index
+            self.game_info["current_level"] = self.current_level
+            self.is_portal_stage = self.stage_index < (len(self.level_sequence) - 1)
+        else:
+            self.level_sequence = list(STAGE_ORDER)
+            self.stage_index = STAGE_ORDER.index(self.current_level) if self.current_level in STAGE_ORDER else 0
+            self.is_portal_stage = False
+
+        self.portal = None
+        self.hound_pending_respawn_at = 0
+        self.hound_pending_hits = 0
 
         self.state = c.NOT_FROZEN
         self.death_timer = 0
@@ -62,6 +91,7 @@ class Level1(tools._State):
 
         self.moving_score_list = []
         self.overhead_info_display = info.OverheadInfo(self.game_info, c.LEVEL)
+        self.overhead_info_display.time = int(self.level_cfg.get("time_limit", 401))
         self.sound_manager = game_sound.Sound(self.overhead_info_display)
 
         self.setup_background()
@@ -84,24 +114,35 @@ class Level1(tools._State):
             self.restore_save_state(pending_save, current_time)
             if pending_msg:
                 self._show_toast(pending_msg, is_error=False)
+        elif not self.is_extraction_mode():
+            # 经典模式连关时继承上一关的大小/火焰形态
+            if bool(self.game_info.get("carry_fire", False)):
+                self.mario.apply_fire_form()
+                self.convert_mushrooms_to_fireflowers()
+            elif bool(self.game_info.get("carry_big", False)):
+                self.mario.apply_big_form()
+                self.convert_mushrooms_to_fireflowers()
 
     def is_extraction_mode(self):
         """判断当前关卡是否处于摸金（搜打撤）模式。"""
         return self.game_info.get("game_mode", "classic") == "extraction"
 
     def _init_mode_systems(self, apply_loadout=True):
-        """根据 game_mode 初始化摸金模式专属容器、掉落、撤离、HUD、猎犬与战前起装形态。"""
+        """根据 game_mode 初始化摸金模式专属容器、掉落、撤离、HUD、猎犬与跨传送门继承状态。"""
         self.hound_death = False
+        self.hound_pending_respawn_at = 0
+        self.hound_pending_hits = 0
         if self.is_extraction_mode():
-            self.overhead_info_display.time = 150
-            self.game_info[c.LIVES] = 1
-            self.overhead_info_display.sync_display(self.game_info)
+            self.loot_manager = LootManager()
+            is_portal_entry = bool(self.game_info.pop("portal_transition", False))
             safe_cap = max(1, min(4, int(self.game_info.get("safe_capacity", 1))))
             self.loadout_cost = max(0, int(self.game_info.get("loadout_cost", 0)))
-            self.inventory = Inventory(max_slots=6, safe_capacity=safe_cap)
-            self.loot_manager = LootManager()
+            self.game_info[c.LIVES] = 1
+
             self.extraction_manager = ExtractionManager()
-            self.extraction_manager.setup_from_pipes(self.pipe_group)
+            self.extraction_manager.setup_from_pipes(
+                self.pipe_group, flag_x=int(self.level_cfg["flag_x"])
+            )
             self.loot_hud = LootHUD(self.loot_manager)
             hcfg = self.loot_manager.get_hound_config()
             self.hound = Hound(
@@ -112,8 +153,51 @@ class Level1(tools._State):
             )
             self.loot_group = pg.sprite.Group()
             self.floating_texts = []
-            if apply_loadout:
-                self._apply_extraction_loadout()
+
+            if is_portal_entry:
+                # 跨传送门无缝继承时间、背包安全箱、形态与猎犬追击（2.5s 出生缓冲）
+                self.overhead_info_display.time = max(
+                    1, int(self.game_info.pop("carry_time", self.loot_manager.extraction_time_limit))
+                )
+                inv_dict = self.game_info.pop("carry_inventory", None)
+                if isinstance(inv_dict, dict):
+                    self.inventory = Inventory.from_dict(inv_dict)
+                    self.game_info["safe_capacity"] = self.inventory.safe_capacity
+                else:
+                    self.inventory = Inventory(max_slots=6, safe_capacity=safe_cap)
+
+                carry_fire = bool(self.game_info.pop("carry_fire", False))
+                carry_big = bool(self.game_info.pop("carry_big", False)) or carry_fire
+                if carry_fire:
+                    self.mario.apply_fire_form()
+                    self.convert_mushrooms_to_fireflowers()
+                elif carry_big:
+                    self.mario.apply_big_form()
+                    self.convert_mushrooms_to_fireflowers()
+
+                if bool(self.game_info.pop("carry_hound_spawned", False)):
+                    self.hound_pending_respawn_at = int(self.current_time) + 2500
+                    self.hound_pending_hits = max(
+                        0, min(self.hound.max_hits - 1, int(self.game_info.pop("carry_hound_hits", 0)))
+                    )
+                    self.floating_texts.append(
+                        FloatingText(
+                            self.mario.rect.centerx,
+                            self.mario.rect.top - 22,
+                            "HOUND INBOUND (2.5s)!",
+                            (255, 110, 90),
+                            self.current_time,
+                        )
+                    )
+                else:
+                    self.game_info.pop("carry_hound_hits", None)
+            else:
+                self.overhead_info_display.time = int(self.loot_manager.extraction_time_limit)
+                self.inventory = Inventory(max_slots=6, safe_capacity=safe_cap)
+                if apply_loadout:
+                    self._apply_extraction_loadout()
+
+            self.overhead_info_display.sync_display(self.game_info)
         else:
             self.loadout_cost = 0
             self.inventory = None
@@ -125,35 +209,34 @@ class Level1(tools._State):
             self.floating_texts = []
 
     def _apply_extraction_loadout(self):
-        """将 PrepState 购买的起装（大马里奥/火焰花）同步到马里奥形态与碰撞盒。"""
+        """将 PrepState 购买的起装（大马里奥/火焰花）原子化同步到马里奥形态与碰撞盒。"""
         want_fire = bool(self.game_info.get("loadout_fire", False))
         want_big = bool(self.game_info.get("loadout_big", False)) or want_fire
         if not want_big:
             return
 
-        self.mario.become_big()
         if want_fire:
-            self.mario.fire = True
-            self.mario.right_frames = self.mario.fire_frames[0]
-            self.mario.left_frames = self.mario.fire_frames[1]
-            bottom = self.mario.rect.bottom
-            left = self.mario.rect.x
-            self.mario.image = self.mario.right_frames[0] if self.mario.facing_right else self.mario.left_frames[0]
-            self.mario.rect = self.mario.image.get_rect()
-            self.mario.rect.bottom = bottom
-            self.mario.rect.x = left
-        self.mario.mask = pg.mask.from_surface(self.mario.image)
+            self.mario.apply_fire_form()
+        else:
+            self.mario.apply_big_form()
         self.convert_mushrooms_to_fireflowers()
 
 
     def setup_background(self):
-        """Sets the background image, rect and scales it to the correct
-        proportions"""
-        self.background = setup.GFX['level_1']
-        self.back_rect = self.background.get_rect()
-        self.background = pg.transform.scale(self.background,
-                                  (int(self.back_rect.width*c.BACKGROUND_MULTIPLER),
-                                  int(self.back_rect.height*c.BACKGROUND_MULTIPLER)))
+        """按关卡配置加载原版背景图或程序化预渲染地下洞穴/黄昏栈桥背景。"""
+        bg_key = self.level_cfg.get("use_image_bg")
+        if bg_key and bg_key in setup.GFX:
+            raw_bg = setup.GFX[bg_key]
+            raw_rect = raw_bg.get_rect()
+            self.background = pg.transform.scale(
+                raw_bg,
+                (int(raw_rect.width * c.BACKGROUND_MULTIPLER),
+                 int(raw_rect.height * c.BACKGROUND_MULTIPLER)),
+            )
+        else:
+            self.background = render_level_background(
+                self.level_cfg, setup.GFX.get("tile_set")
+            )
         self.back_rect = self.background.get_rect()
         width = self.back_rect.width
         height = self.back_rect.height
@@ -161,272 +244,135 @@ class Level1(tools._State):
         self.level = pg.Surface((width, height)).convert()
         self.level_rect = self.level.get_rect()
         self.viewport = setup.SCREEN.get_rect(bottom=self.level_rect.bottom)
-        self.viewport.x = self.game_info[c.CAMERA_START_X]
+        max_cam = max(0, self.level_rect.w - self.viewport.w)
+        self.viewport.x = max(0, min(max_cam, int(self.game_info[c.CAMERA_START_X])))
         self._camera_x = float(self.viewport.x)
 
 
     def setup_ground(self):
-        """Creates collideable, invisible rectangles over top of the ground for
-        sprites to walk on"""
-        ground_rect1 = collider.Collider(0, c.GROUND_HEIGHT,    2953, 60)
-        ground_rect2 = collider.Collider(3048, c.GROUND_HEIGHT,  635, 60)
-        ground_rect3 = collider.Collider(3819, c.GROUND_HEIGHT, 2735, 60)
-        ground_rect4 = collider.Collider(6647, c.GROUND_HEIGHT, 2300, 60)
-
-        self.ground_group = pg.sprite.Group(ground_rect1,
-                                           ground_rect2,
-                                           ground_rect3,
-                                           ground_rect4)
+        """按当前关卡配置创建地面、悬空栈桥及地下洞穴顶部岩顶碰撞体。"""
+        rects = [
+            collider.Collider(x, y, w, h)
+            for (x, y, w, h) in self.level_cfg.get("ground", [])
+        ]
+        for (x, y, w, h) in self.level_cfg.get("ceiling_segments", []):
+            rects.append(collider.Collider(x, y, w, h))
+        self.ground_group = pg.sprite.Group(*rects)
 
 
     def setup_pipes(self):
-        """Create collideable rects for all the pipes"""
-
-        pipe1 = collider.Collider(1202, 452, 83, 82)
-        pipe2 = collider.Collider(1631, 409, 83, 140)
-        pipe3 = collider.Collider(1973, 366, 83, 170)
-        pipe4 = collider.Collider(2445, 366, 83, 170)
-        pipe5 = collider.Collider(6989, 452, 83, 82)
-        pipe6 = collider.Collider(7675, 452, 83, 82)
-
-        self.pipe_group = pg.sprite.Group(pipe1, pipe2,
-                                          pipe3, pipe4,
-                                          pipe5, pipe6)
+        """按当前关卡配置创建水管碰撞体。"""
+        pipe_list = [
+            collider.Collider(x, y, w, h)
+            for (x, y, w, h) in self.level_cfg.get("pipes", [])
+        ]
+        self.pipe_group = pg.sprite.Group(*pipe_list)
 
 
     def setup_steps(self):
-        """Create collideable rects for all the steps"""
-        step1 = collider.Collider(5745, 495, 40, 44)
-        step2 = collider.Collider(5788, 452, 40, 44)
-        step3 = collider.Collider(5831, 409, 40, 44)
-        step4 = collider.Collider(5874, 366, 40, 176)
-
-
-        step5 = collider.Collider(6001, 366, 40, 176)
-        step6 = collider.Collider(6044, 408, 40, 40)
-        step7 = collider.Collider(6087, 452, 40, 40)
-        step8 = collider.Collider(6130, 495, 40, 40)
-
-        step9 = collider.Collider(6345, 495, 40, 40)
-        step10 = collider.Collider(6388, 452, 40, 40)
-        step11 = collider.Collider(6431, 409, 40, 40)
-        step12 = collider.Collider(6474, 366, 40, 40)
-        step13 = collider.Collider(6517, 366, 40, 176)
-
-        step14 = collider.Collider(6644, 366, 40, 176)
-        step15 = collider.Collider(6687, 408, 40, 40)
-        step16 = collider.Collider(6728, 452, 40, 40)
-        step17 = collider.Collider(6771, 495, 40, 40)
-
-        step18 = collider.Collider(7760, 495, 40, 40)
-        step19 = collider.Collider(7803, 452, 40, 40)
-        step20 = collider.Collider(7845, 409, 40, 40)
-        step21 = collider.Collider(7888, 366, 40, 40)
-        step22 = collider.Collider(7931, 323, 40, 40)
-        step23 = collider.Collider(7974, 280, 40, 40)
-        step24 = collider.Collider(8017, 237, 40, 40)
-        step25 = collider.Collider(8060, 194, 40, 40)
-        step26 = collider.Collider(8103, 194, 40, 360)
-
-        step27 = collider.Collider(8488, 495, 40, 40)
-
-        self.step_group = pg.sprite.Group(step1,  step2,
-                                          step3,  step4,
-                                          step5,  step6,
-                                          step7,  step8,
-                                          step9,  step10,
-                                          step11, step12,
-                                          step13, step14,
-                                          step15, step16,
-                                          step17, step18,
-                                          step19, step20,
-                                          step21, step22,
-                                          step23, step24,
-                                          step25, step26,
-                                          step27)
+        """按当前关卡配置创建阶梯与平台石块碰撞体。"""
+        step_list = [
+            collider.Collider(x, y, w, h)
+            for (x, y, w, h) in self.level_cfg.get("steps", [])
+        ]
+        self.step_group = pg.sprite.Group(*step_list)
 
 
     def setup_bricks(self):
-        """Creates all the breakable bricks for the level.  Coin and
-        powerup groups are created so they can be passed to bricks."""
+        """按当前关卡配置创建可击碎/含道具砖块并分配唯一 spawn_index。"""
         self.coin_group = pg.sprite.Group()
         self.powerup_group = pg.sprite.Group()
         self.brick_pieces_group = pg.sprite.Group()
 
-        brick1  = bricks.Brick(858,  365)
-        brick2  = bricks.Brick(944,  365)
-        brick3  = bricks.Brick(1030, 365)
-        brick4  = bricks.Brick(3299, 365)
-        brick5  = bricks.Brick(3385, 365)
-        brick6  = bricks.Brick(3430, 193)
-        brick7  = bricks.Brick(3473, 193)
-        brick8  = bricks.Brick(3516, 193)
-        brick9  = bricks.Brick(3559, 193)
-        brick10 = bricks.Brick(3602, 193)
-        brick11 = bricks.Brick(3645, 193)
-        brick12 = bricks.Brick(3688, 193)
-        brick13 = bricks.Brick(3731, 193)
-        brick14 = bricks.Brick(3901, 193)
-        brick15 = bricks.Brick(3944, 193)
-        brick16 = bricks.Brick(3987, 193)
-        brick17 = bricks.Brick(4030, 365, c.SIXCOINS, self.coin_group)
-        brick18 = bricks.Brick(4287, 365)
-        brick19 = bricks.Brick(4330, 365, c.STAR, self.powerup_group)
-        brick20 = bricks.Brick(5058, 365)
-        brick21 = bricks.Brick(5187, 193)
-        brick22 = bricks.Brick(5230, 193)
-        brick23 = bricks.Brick(5273, 193)
-        brick24 = bricks.Brick(5488, 193)
-        brick25 = bricks.Brick(5574, 193)
-        brick26 = bricks.Brick(5617, 193)
-        brick27 = bricks.Brick(5531, 365)
-        brick28 = bricks.Brick(5574, 365)
-        brick29 = bricks.Brick(7202, 365)
-        brick30 = bricks.Brick(7245, 365)
-        brick31 = bricks.Brick(7331, 365)
-
-        brick_list = [
-            brick1, brick2, brick3, brick4, brick5, brick6, brick7, brick8,
-            brick9, brick10, brick11, brick12, brick13, brick14, brick15, brick16,
-            brick17, brick18, brick19, brick20, brick21, brick22, brick23, brick24,
-            brick25, brick26, brick27, brick28, brick29, brick30, brick31,
-        ]
-        for idx, brick in enumerate(brick_list):
-            brick.spawn_index = idx
-            brick.loot_dropped = False
+        brick_list = []
+        for idx, (bx, by, contents) in enumerate(self.level_cfg.get("bricks", [])):
+            if contents == c.SIXCOINS:
+                sp = bricks.Brick(bx, by, contents, self.coin_group)
+            elif contents is not None:
+                sp = bricks.Brick(bx, by, contents, self.powerup_group)
+            else:
+                sp = bricks.Brick(bx, by)
+            sp.spawn_index = idx
+            sp.loot_dropped = False
+            brick_list.append(sp)
         self.initial_bricks = brick_list
         self.brick_group = pg.sprite.Group(*brick_list)
 
 
     def setup_coin_boxes(self):
-        """Creates all the coin boxes and puts them in a sprite group"""
-        coin_box1  = coin_box.Coin_box(685, 365, c.COIN, self.coin_group)
-        coin_box2  = coin_box.Coin_box(901, 365, c.MUSHROOM, self.powerup_group)
-        coin_box3  = coin_box.Coin_box(987, 365, c.COIN, self.coin_group)
-        coin_box4  = coin_box.Coin_box(943, 193, c.COIN, self.coin_group)
-        coin_box5  = coin_box.Coin_box(3342, 365, c.MUSHROOM, self.powerup_group)
-        coin_box6  = coin_box.Coin_box(4030, 193, c.COIN, self.coin_group)
-        coin_box7  = coin_box.Coin_box(4544, 365, c.COIN, self.coin_group)
-        coin_box8  = coin_box.Coin_box(4672, 365, c.COIN, self.coin_group)
-        coin_box9  = coin_box.Coin_box(4672, 193, c.MUSHROOM, self.powerup_group)
-        coin_box10 = coin_box.Coin_box(4800, 365, c.COIN, self.coin_group)
-        coin_box11 = coin_box.Coin_box(5531, 193, c.COIN, self.coin_group)
-        coin_box12 = coin_box.Coin_box(7288, 365, c.COIN, self.coin_group)
-
-        coin_box_list = [
-            coin_box1, coin_box2, coin_box3, coin_box4,
-            coin_box5, coin_box6, coin_box7, coin_box8,
-            coin_box9, coin_box10, coin_box11, coin_box12,
-        ]
-        for idx, box in enumerate(coin_box_list):
+        """按当前关卡配置创建问号宝箱并分配唯一 spawn_index。"""
+        coin_box_list = []
+        for idx, (cx, cy, contents) in enumerate(self.level_cfg.get("coin_boxes", [])):
+            target_group = self.coin_group if contents == c.COIN else self.powerup_group
+            box = coin_box.Coin_box(cx, cy, contents, target_group)
             box.spawn_index = idx
+            coin_box_list.append(box)
         self.initial_coin_boxes = coin_box_list
         self.coin_box_group = pg.sprite.Group(*coin_box_list)
 
 
     def setup_flag_pole(self):
-        """Creates the flag pole at the end of the level"""
-        self.flag = flagpole.Flag(8505, 100)
+        """摸金前两关终点生成交互式传送门，最终关与经典模式正常生成结束旗杆。"""
+        fx = int(self.level_cfg["flag_x"])
+        if getattr(self, "is_portal_stage", False):
+            self.flag = None
+            self.flag_pole_group = pg.sprite.Group()
+            next_idx = self.stage_index + 1
+            next_lvl = self.level_sequence[next_idx]
+            self.portal = Portal(
+                fx,
+                c.GROUND_HEIGHT,
+                next_level=next_lvl,
+                next_stage_num=next_idx + 1,
+                total_stages=len(self.level_sequence),
+            )
+            return
 
-        pole0 = flagpole.Pole(8505, 97)
-        pole1 = flagpole.Pole(8505, 137)
-        pole2 = flagpole.Pole(8505, 177)
-        pole3 = flagpole.Pole(8505, 217)
-        pole4 = flagpole.Pole(8505, 257)
-        pole5 = flagpole.Pole(8505, 297)
-        pole6 = flagpole.Pole(8505, 337)
-        pole7 = flagpole.Pole(8505, 377)
-        pole8 = flagpole.Pole(8505, 417)
-        pole9 = flagpole.Pole(8505, 450)
+        self.portal = None
+        self.flag = flagpole.Flag(fx, 100)
 
-        finial = flagpole.Finial(8507, 97)
-
-        self.flag_pole_group = pg.sprite.Group(self.flag,
-                                               finial,
-                                               pole0,
-                                               pole1,
-                                               pole2,
-                                               pole3,
-                                               pole4,
-                                               pole5,
-                                               pole6,
-                                               pole7,
-                                               pole8,
-                                               pole9)
+        poles = [
+            flagpole.Pole(fx, py)
+            for py in (97, 137, 177, 217, 257, 297, 337, 377, 417, 450)
+        ]
+        finial = flagpole.Finial(fx + 2, 97)
+        self.flag_pole_group = pg.sprite.Group(self.flag, finial, *poles)
 
 
     def setup_enemies(self):
-        """Creates all the enemies and stores them in a list of lists."""
-        goomba0 = enemies.Goomba()
-        goomba1 = enemies.Goomba()
-        goomba2 = enemies.Goomba()
-        goomba3 = enemies.Goomba()
-        goomba4 = enemies.Goomba(193)
-        goomba5 = enemies.Goomba(193)
-        goomba6 = enemies.Goomba()
-        goomba7 = enemies.Goomba()
-        goomba8 = enemies.Goomba()
-        goomba9 = enemies.Goomba()
-        goomba10 = enemies.Goomba()
-        goomba11 = enemies.Goomba()
-        goomba12 = enemies.Goomba()
-        goomba13 = enemies.Goomba()
-        goomba14 = enemies.Goomba()
-        goomba15 = enemies.Goomba()
-
-        koopa0 = enemies.Koopa()
-
-        enemy_group1 = pg.sprite.Group(goomba0)
-        enemy_group2 = pg.sprite.Group(goomba1)
-        enemy_group3 = pg.sprite.Group(goomba2, goomba3)
-        enemy_group4 = pg.sprite.Group(goomba4, goomba5)
-        enemy_group5 = pg.sprite.Group(goomba6, goomba7)
-        enemy_group6 = pg.sprite.Group(koopa0)
-        enemy_group7 = pg.sprite.Group(goomba8, goomba9)
-        enemy_group8 = pg.sprite.Group(goomba10, goomba11)
-        enemy_group9 = pg.sprite.Group(goomba12, goomba13)
-        enemy_group10 = pg.sprite.Group(goomba14, goomba15)
-
-        self.enemy_group_list = [enemy_group1,
-                                 enemy_group2,
-                                 enemy_group3,
-                                 enemy_group4,
-                                 enemy_group5,
-                                 enemy_group6,
-                                 enemy_group7,
-                                 enemy_group8,
-                                 enemy_group9,
-                                 enemy_group10]
+        """按当前关卡配置创建分段敌人编队列表。"""
+        self.enemy_group_list = []
+        for _spawn_x, specs in self.level_cfg.get("enemies", []):
+            grp = pg.sprite.Group()
+            for e_type, y_bottom in specs:
+                if e_type == c.KOOPA:
+                    grp.add(enemies.Koopa(y=y_bottom))
+                else:
+                    grp.add(enemies.Goomba(y=y_bottom))
+            self.enemy_group_list.append(grp)
 
 
     def setup_mario(self):
-        """Places Mario at the beginning of the level"""
+        """将马里奥放置在当前关卡起始位置。"""
         self.mario = mario.Mario()
-        self.mario.rect.x = self.viewport.x + 110
-        self.mario.rect.bottom = c.GROUND_HEIGHT
+        self.mario.rect.x = self.viewport.x + int(self.level_cfg.get("mario_start_x", 110))
+        self.mario.rect.bottom = int(self.level_cfg.get("mario_start_bottom", c.GROUND_HEIGHT))
 
 
     def setup_checkpoints(self):
-        """Creates invisible checkpoints that when collided will trigger
-        the creation of enemies from the self.enemy_group_list"""
-        check1 = checkpoint.Checkpoint(510, "1")
-        check2 = checkpoint.Checkpoint(1400, '2')
-        check3 = checkpoint.Checkpoint(1740, '3')
-        check4 = checkpoint.Checkpoint(3080, '4')
-        check5 = checkpoint.Checkpoint(3750, '5')
-        check6 = checkpoint.Checkpoint(4150, '6')
-        check7 = checkpoint.Checkpoint(4470, '7')
-        check8 = checkpoint.Checkpoint(4950, '8')
-        check9 = checkpoint.Checkpoint(5100, '9')
-        check10 = checkpoint.Checkpoint(6800, '10')
-        check11 = checkpoint.Checkpoint(8504, '11', 5, 6)
-        check12 = checkpoint.Checkpoint(8775, '12')
-        check13 = checkpoint.Checkpoint(2740, 'secret_mushroom', 360, 40, 12)
+        """按当前关卡配置创建刷怪、旗杆、城堡及隐藏蘑菇触发点。"""
+        checkpoint_list = []
+        for idx, (cp_x, _specs) in enumerate(self.level_cfg.get("enemies", []), start=1):
+            checkpoint_list.append(checkpoint.Checkpoint(cp_x, str(idx)))
 
-        checkpoint_list = [
-            check1, check2, check3, check4, check5, check6,
-            check7, check8, check9, check10, check11, check12, check13,
-        ]
+        if not getattr(self, "is_portal_stage", False):
+            checkpoint_list.append(checkpoint.Checkpoint(int(self.level_cfg["flag_cp_x"]), "11", 5, 6))
+            checkpoint_list.append(checkpoint.Checkpoint(int(self.level_cfg["castle_x"]), "12"))
+
+        for extra in self.level_cfg.get("extra_checkpoints", []):
+            ex_x, ex_name, ex_y, ex_w, ex_h = extra
+            checkpoint_list.append(checkpoint.Checkpoint(ex_x, ex_name, ex_y, ex_w, ex_h))
+
         for idx, cp in enumerate(checkpoint_list):
             cp.spawn_index = idx
         self.initial_checkpoints = checkpoint_list
@@ -587,7 +533,30 @@ class Level1(tools._State):
             return
 
         if not self.hound.spawned:
-            if self.inventory.get_total_value() >= self.hound.trigger_value:
+            if getattr(self, "hound_pending_respawn_at", 0) > 0:
+                if int(self.current_time) >= self.hound_pending_respawn_at:
+                    self.hound_pending_respawn_at = 0
+                    self.hound.wake_up(
+                        self.mario.rect.centerx,
+                        self.mario.rect.centery,
+                        self.current_time,
+                        level_width=self.level_rect.w,
+                    )
+                    self.hound.hits = getattr(self, "hound_pending_hits", 0)
+                    self.hound_pending_hits = 0
+                    setup.SFX["powerup_appears"].play()
+                    self.floating_texts.append(
+                        FloatingText(
+                            self.mario.rect.centerx,
+                            self.mario.rect.top - 24,
+                            "THE HOUND FOUND YOU!",
+                            (255, 70, 70),
+                            self.current_time,
+                        )
+                    )
+                else:
+                    return
+            elif self.inventory.get_total_value() >= self.hound.trigger_value:
                 self.hound.wake_up(
                     self.mario.rect.centerx,
                     self.mario.rect.centery,
@@ -691,12 +660,51 @@ class Level1(tools._State):
                     self.state = c.FROZEN
 
     def _spawn_loot_at(self, source, x, y):
-        """在摸金模式下按来源与坐标生成战利品掉落实体。"""
+        """在摸金模式下按来源、坐标与当前阶段（0/1/2）生成战利品掉落实体。"""
         if not self.is_extraction_mode() or self.loot_manager is None:
             return
-        item_data = self.loot_manager.roll_loot(source, x)
+        item_data = self.loot_manager.roll_loot(source, x, stage_index=self.stage_index)
         r_col = self.loot_manager.get_rarity_color(item_data["rarity"])
         self.loot_group.add(LootItem(x, y, item_data, r_col))
+
+    def _enter_portal(self):
+        """玩家主动按下 E/UP 进入传送门，无缝携带全部局内状态前往下一张随机拼接地图。"""
+        next_idx = self.stage_index + 1
+        if next_idx >= len(self.level_sequence):
+            return
+        next_level = self.level_sequence[next_idx]
+        hound_active = bool(
+            self.hound is not None
+            and (self.hound.spawned or getattr(self, "hound_pending_respawn_at", 0) > 0)
+        )
+        hound_hits = (
+            int(self.hound.hits)
+            if (self.hound is not None and self.hound.spawned)
+            else int(getattr(self, "hound_pending_hits", 0))
+        )
+
+        self.persist["game_mode"] = "extraction"
+        self.persist["level_sequence"] = list(self.level_sequence)
+        self.persist["stage_index"] = next_idx
+        self.persist["current_level"] = next_level
+        self.persist["portal_transition"] = True
+        self.persist["carry_inventory"] = self.inventory.to_dict()
+        self.persist["carry_time"] = max(1, int(self.overhead_info_display.time))
+        self.persist["carry_big"] = bool(self.mario.big)
+        self.persist["carry_fire"] = bool(self.mario.fire)
+        self.persist["carry_hound_spawned"] = hound_active
+        self.persist["carry_hound_hits"] = hound_hits
+        self.persist["safe_capacity"] = int(self.inventory.safe_capacity)
+        self.persist["loadout_cost"] = int(getattr(self, "loadout_cost", 0))
+        self.game_info[c.CAMERA_START_X] = 0
+
+        self.sound_manager.stop_music()
+        self._show_toast(
+            "Stage {}/{} [{}]".format(next_idx + 1, len(self.level_sequence), next_level),
+            is_error=False,
+        )
+        self.next = c.LOAD_SCREEN
+        self.done = True
 
     def _finish_extraction(self, success, zone=None):
         """生成本局摸金结算明细并切换至 ResultState（局外结算界面）。"""
@@ -745,13 +753,13 @@ class Level1(tools._State):
         if checkpoint:
             checkpoint.kill()
 
-            for i in range(1,11):
+            for i in range(1, len(self.enemy_group_list) + 1):
                 if checkpoint.name == str(i):
-                    for index, enemy in enumerate(self.enemy_group_list[i -1]):
+                    for index, enemy in enumerate(self.enemy_group_list[i - 1]):
                         enemy.rect.x = self.viewport.right + (index * 60)
-                    self.enemy_group.add(self.enemy_group_list[i-1])
+                    self.enemy_group.add(self.enemy_group_list[i - 1])
 
-            if checkpoint.name == '11':
+            if checkpoint.name == '11' and self.flag is not None:
                 self.mario.state = c.FLAGPOLE
                 self.mario.invincible = False
                 self.mario.flag_pole_right = checkpoint.rect.right
@@ -787,7 +795,7 @@ class Level1(tools._State):
     def create_flag_points(self):
         """Creates the points that appear when Mario touches the
         flag pole"""
-        x = 8518
+        x = int(self.level_cfg["flag_x"]) + 13
         y = c.GROUND_HEIGHT - 60
         mario_bottom = self.mario.rect.bottom
 
@@ -1648,7 +1656,9 @@ class Level1(tools._State):
 
     def check_flag(self):
         """Adjusts mario's state when the flag is at the bottom"""
-        if (self.flag.state == c.BOTTOM_OF_POLE
+        # 摸金模式前两关使用传送门替代终点旗杆，self.flag 为 None，需先判空防止变小/受伤过渡帧崩溃
+        if (self.flag is not None
+            and self.flag.state == c.BOTTOM_OF_POLE
             and self.mario.state == c.FLAGPOLE):
             self.mario.set_state_to_bottom_of_pole()
 
@@ -1694,17 +1704,22 @@ class Level1(tools._State):
         if self.persist[c.LIVES] == 0:
             self.persist["classic_cleared"] = False
             self.persist["classic_timeout"] = bool(getattr(self, "time_out_death", False))
+            self.persist.pop("carry_big", None)
+            self.persist.pop("carry_fire", None)
             self.next = c.GAME_OVER
             self.game_info[c.CAMERA_START_X] = 0
         elif self.mario.dead == False:
-            self.persist["classic_cleared"] = True
-            self.persist["classic_timeout"] = False
-            self.next = c.GAME_OVER
+            # 通关阶段由 end_game() 决定进入下一关（1-1 -> 1-2 -> 1-3）或胜利结算
             self.game_info[c.CAMERA_START_X] = 0
         elif self.overhead_info_display.time == 0:
+            self.persist.pop("carry_big", None)
+            self.persist.pop("carry_fire", None)
             self.next = c.TIME_OUT
         else:
-            if self.mario.rect.x > 3670 \
+            self.persist.pop("carry_big", None)
+            self.persist.pop("carry_fire", None)
+            if self.current_level == "1-1" \
+                    and self.mario.rect.x > 3670 \
                     and self.game_info[c.CAMERA_START_X] == 0:
                 self.game_info[c.CAMERA_START_X] = 3440
             self.next = c.LOAD_SCREEN
@@ -1745,7 +1760,9 @@ class Level1(tools._State):
 
         if self.overhead_info_display.state == c.END_OF_LEVEL:
             self.state = c.FLAG_AND_FIREWORKS
-            self.flag_pole_group.add(castle_flag.Flag(8745, 322))
+            self.flag_pole_group.add(
+                castle_flag.Flag(int(self.level_cfg["castle_flag_x"]), 322)
+            )
 
 
     def update_flag_and_fireworks(self):
@@ -1759,15 +1776,33 @@ class Level1(tools._State):
 
 
     def end_game(self):
-        """End the game"""
+        """End the level: 摸金模式进撤离结算，经典模式按 1-1 -> 1-2 -> 1-3 依次推进，全通后胜利结算。"""
         if self.flag_timer == 0:
             self.flag_timer = self.current_time
         elif (self.current_time - self.flag_timer) > 2000:
             if self.is_extraction_mode():
                 self._finish_extraction(success=True, zone=self.extraction_manager.perfect_zone)
                 return
-            self.set_game_info_values()
-            self.next = c.GAME_OVER
+
+            if self.game_info[c.SCORE] > self.persist[c.TOP_SCORE]:
+                self.persist[c.TOP_SCORE] = self.game_info[c.SCORE]
+            self.game_info[c.CAMERA_START_X] = 0
+
+            next_lvl = get_next_level(self.current_level)
+            if next_lvl is not None:
+                self.persist["current_level"] = next_lvl
+                self.persist["carry_big"] = bool(self.mario.big)
+                self.persist["carry_fire"] = bool(self.mario.fire)
+                self.persist["classic_cleared"] = False
+                self.persist["classic_timeout"] = False
+                self.next = c.LOAD_SCREEN
+            else:
+                self.persist["classic_cleared"] = True
+                self.persist["classic_timeout"] = False
+                self.persist.pop("carry_big", None)
+                self.persist.pop("carry_fire", None)
+                self.next = c.GAME_OVER
+
             self.sound_manager.stop_music()
             self.done = True
 
@@ -1777,6 +1812,8 @@ class Level1(tools._State):
         self.level.blit(self.background, self.viewport, self.viewport)
         if self.is_extraction_mode() and self.extraction_manager is not None:
             self.extraction_manager.draw_zone_markers(self.level, self.current_time)
+        if self.is_extraction_mode() and getattr(self, "portal", None) is not None:
+            self.portal.draw(self.level, self.current_time)
         if self.flag_score:
             self.flag_score.draw(self.level)
         self.powerup_group.draw(self.level)
@@ -1801,6 +1838,9 @@ class Level1(tools._State):
         for score in self.moving_score_list:
             score.draw(surface)
         if self.is_extraction_mode() and self.loot_hud is not None:
+            if getattr(self, "portal", None) is not None:
+                self.portal.draw_prompt(surface, self.mario, self.viewport)
+            pending_ms = max(0, int(getattr(self, "hound_pending_respawn_at", 0)) - int(self.current_time))
             self.loot_hud.draw(
                 surface,
                 self.mario,
@@ -1809,6 +1849,10 @@ class Level1(tools._State):
                 self.extraction_manager,
                 hound=self.hound,
                 current_time=self.current_time,
+                stage_index=self.stage_index,
+                total_stages=len(self.level_sequence),
+                current_level=self.current_level,
+                hound_pending_ms=pending_ms,
             )
         else:
             self._draw_control_hints(surface)
@@ -1828,9 +1872,19 @@ class Level1(tools._State):
         surface.blit(bg, (10, c.SCREEN_HEIGHT - bg.get_height() - 6))
 
     def get_event(self, event):
-        """响应关卡内存档/读档双套快捷键。"""
+        """响应关卡内存档/读档双套快捷键以及摸金模式传送门主动交互（E / UP）。"""
         if event.type != pg.KEYDOWN:
             return
+        if event.key in (pg.K_e, pg.K_UP):
+            if (
+                self.is_extraction_mode()
+                and getattr(self, "is_portal_stage", False)
+                and getattr(self, "portal", None) is not None
+                and self._can_save()
+                and self.portal.is_player_in_range(self.mario.rect)
+            ):
+                self._enter_portal()
+                return
         if event.key in SAVE_KEY_SLOTS:
             self._handle_save(SAVE_KEY_SLOTS[event.key])
         elif event.key in LOAD_KEY_SLOTS:
@@ -1976,6 +2030,7 @@ class Level1(tools._State):
 
         payload = {
             "game_mode": self.game_info.get("game_mode", "classic"),
+            "current_level": self.current_level,
             "game_info": {
                 c.COIN_TOTAL: int(self.game_info[c.COIN_TOTAL]),
                 c.SCORE: int(self.game_info[c.SCORE]),
@@ -2000,16 +2055,42 @@ class Level1(tools._State):
             },
         }
         if self.is_extraction_mode() and self.inventory is not None:
+            payload["level_sequence"] = list(self.level_sequence)
+            payload["stage_index"] = int(self.stage_index)
             payload["inventory"] = self.inventory.to_dict()
             payload["loadout_cost"] = int(getattr(self, "loadout_cost", self.game_info.get("loadout_cost", 0)))
             if self.hound is not None:
-                payload["level"]["hound"] = self.hound.export_save_state(current_time)
+                h_state = self.hound.export_save_state(current_time)
+                pending_ttl = max(0, int(getattr(self, "hound_pending_respawn_at", 0)) - int(current_time))
+                h_state["pending_respawn_ttl"] = pending_ttl
+                h_state["pending_hits"] = int(getattr(self, "hound_pending_hits", 0))
+                payload["level"]["hound"] = h_state
         return payload
 
     def restore_save_state(self, save_data, current_time):
         """从已校验的存档字典差量重建关卡实体、马里奥、HUD 与音频状态。"""
         saved_game = save_data["game_info"]
         self.game_info["game_mode"] = save_data.get("game_mode", "classic")
+        self.level_cfg = get_level_config(save_data.get("current_level", "1-1"))
+        self.current_level = self.level_cfg["id"]
+        self.game_info["current_level"] = self.current_level
+        if self.is_extraction_mode():
+            saved_seq = save_data.get("level_sequence")
+            if isinstance(saved_seq, list) and len(saved_seq) >= 1:
+                self.level_sequence = list(saved_seq)
+            else:
+                self.level_sequence = list(STAGE_ORDER)
+            self.stage_index = max(0, min(len(self.level_sequence) - 1, int(save_data.get("stage_index", 0))))
+            self.is_portal_stage = self.stage_index < (len(self.level_sequence) - 1)
+            self.game_info["level_sequence"] = list(self.level_sequence)
+            self.game_info["stage_index"] = self.stage_index
+        else:
+            self.level_sequence = list(STAGE_ORDER)
+            self.stage_index = STAGE_ORDER.index(self.current_level) if self.current_level in STAGE_ORDER else 0
+            self.is_portal_stage = False
+        self.portal = None
+        self.hound_pending_respawn_at = 0
+        self.hound_pending_hits = 0
         self.game_info[c.COIN_TOTAL] = int(saved_game[c.COIN_TOTAL])
         self.game_info[c.SCORE] = int(saved_game[c.SCORE])
         self.game_info[c.TOP_SCORE] = int(saved_game[c.TOP_SCORE])
@@ -2153,7 +2234,12 @@ class Level1(tools._State):
                 )
                 self.loot_group.add(loot)
             if self.hound is not None and level_data.get("hound") is not None:
-                self.hound.restore_save_state(level_data["hound"], current_time)
+                h_data = level_data["hound"]
+                self.hound.restore_save_state(h_data, current_time)
+                p_ttl = max(0, int(h_data.get("pending_respawn_ttl", 0)))
+                if not self.hound.spawned and p_ttl > 0:
+                    self.hound_pending_respawn_at = int(current_time) + p_ttl
+                    self.hound_pending_hits = max(0, int(h_data.get("pending_hits", 0)))
 
         # 5. 恢复马里奥并重新绑定到 mario_and_enemy_group
         self.mario.restore_save_state(save_data["mario"], current_time)

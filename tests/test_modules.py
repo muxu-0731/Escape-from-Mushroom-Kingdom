@@ -471,5 +471,423 @@ class TestHoundAndFailureSettlement(unittest.TestCase):
         self.assertAlmostEqual(c.JUMP_GRAVITY, 0.31, places=2)
 
 
+class TestMultiLevelAndFireLoadout(unittest.TestCase):
+    """测试多关卡配置可达性、程序化背景渲染、存档关卡恢复与火焰花起装形态。"""
+
+    def test_level_configs_progression_and_reachability(self):
+        """验证 1-1/1-2/1-3 顺序推进、坑宽<=160px、高差<=120px 及终点坐标合法性。"""
+        from data.level_configs import STAGE_ORDER, get_level_config, get_next_level
+
+        self.assertEqual(STAGE_ORDER, ("1-1", "1-2", "1-3"))
+        self.assertEqual(get_next_level("1-1"), "1-2")
+        self.assertEqual(get_next_level("1-2"), "1-3")
+        self.assertIsNone(get_next_level("1-3"))
+        self.assertEqual(get_level_config("unknown")["id"], "1-1")
+
+        for lid in ("1-2", "1-3"):
+            cfg = get_level_config(lid)
+            self.assertLess(cfg["flag_x"], cfg["castle_x"])
+            self.assertLess(cfg["castle_x"], cfg["width"])
+            self.assertGreaterEqual(len(cfg["pipes"]), 5)
+            segs = cfg["ground"]
+            for i in range(len(segs) - 1):
+                x1, y1, w1, _h1 = segs[i]
+                x2, y2, _w2, _h2 = segs[i + 1]
+                gap = x2 - (x1 + w1)
+                rise = y1 - y2  # 正值表示向右升高
+                self.assertLessEqual(gap, 160, "{} gap {} too wide".format(lid, gap))
+                self.assertLessEqual(rise, 120, "{} rise {} too high".format(lid, rise))
+
+    def test_procedural_backgrounds_and_save_level_id(self):
+        """验证 1-2 与 1-3 程序化背景无图片依赖正常渲染，且存档能保留/校验 current_level。"""
+        from data.level_configs import get_level_config
+        from data.level_renderer import render_level_background
+
+        bg_12 = render_level_background(get_level_config("1-2"))
+        bg_13 = render_level_background(get_level_config("1-3"))
+        self.assertEqual(bg_12.get_size(), (6400, 600))
+        self.assertEqual(bg_13.get_size(), (6800, 600))
+        self.assertNotEqual(bg_12.get_at((100, 100)), bg_13.get_at((100, 100)))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sm = SaveManager(save_dir=tmpdir)
+            payload = TestSaveManager._sample_state()
+            payload["current_level"] = "1-2"
+            ok, msg = sm.save_slot(1, payload)
+            self.assertTrue(ok, msg)
+            ok_l, loaded, _ = sm.load_slot(1)
+            self.assertTrue(ok_l)
+            self.assertEqual(loaded["current_level"], "1-2")
+            self.assertEqual(loaded["meta"]["current_level"], "1-2")
+
+            bad_payload = TestSaveManager._sample_state()
+            bad_payload["current_level"] = "9-9"
+            ok_bad, _ = sm.save_slot(2, bad_payload)
+            self.assertFalse(ok_bad)
+
+    def test_fire_loadout_sets_big_and_fire(self):
+        """在隔离子进程中实测火焰花起装同时激活 mario.big 与 mario.fire 且未污染当前测试进程。"""
+        import subprocess
+        env = dict(os.environ)
+        env["SDL_VIDEODRIVER"] = "dummy"
+        env["SDL_AUDIODRIVER"] = "dummy"
+        code = (
+            "import sys; sys.path.insert(0, r'" + PROJECT_ROOT.replace("\\", "\\\\") + "');"
+            "from data import setup, tools, constants as c;"
+            "from data.states.level1 import Level1;"
+            "lvl = Level1();"
+            "p = {c.COIN_TOTAL:0,c.SCORE:0,c.LIVES:1,c.TOP_SCORE:0,c.CURRENT_TIME:0,"
+            "c.LEVEL_STATE:None,c.CAMERA_START_X:0,c.MARIO_DEAD:False,"
+            "'game_mode':'extraction','current_level':'1-1','loadout_big':False,'loadout_fire':True,"
+            "'safe_capacity':1,'loadout_cost':1200};"
+            "lvl.startup(1000, p);"
+            "assert lvl.mario.big is True and lvl.mario.fire is True;"
+            "assert lvl.mario.right_frames is lvl.mario.fire_frames[0];"
+            "lvl.update(setup.SCREEN, tools.pg.key.get_pressed(), 1016);"
+            "assert lvl.mario.big is True and lvl.mario.fire is True;"
+            "print('FIRE_LOADOUT_SUBPROC_OK')"
+        )
+        out = subprocess.check_output([sys.executable, "-B", "-c", code], cwd=PROJECT_ROOT, env=env, text=True)
+        self.assertIn("FIRE_LOADOUT_SUBPROC_OK", out)
+        self.assertNotIn("data.setup", sys.modules)
+
+
+class TestPortalAndRandomRaid(unittest.TestCase):
+    """测试随机三关拼接、传送门组件、阶段爆率梯度与跨关状态继承。"""
+
+    def test_portal_range_and_offscreen_render(self):
+        """验证传送门交互判定及无窗口离屏渲染正常。"""
+        from data.components.portal import Portal
+
+        self.assertNotIn("data.setup", sys.modules)
+        portal = Portal(1000, ground_y=538, next_level="1-2", next_stage_num=2, total_stages=3)
+        near_rect = pg.Rect(980, 460, 40, 80)
+        far_rect = pg.Rect(500, 460, 40, 80)
+        self.assertTrue(portal.is_player_in_range(near_rect))
+        self.assertFalse(portal.is_player_in_range(far_rect))
+
+        surf = pg.Surface((1400, 600))
+        portal.draw(surf, 1200)
+
+    def test_stage_zone_info_and_loot_tier_scaling(self):
+        """验证 270s 初始时限、三阶段风险标签以及极危区平均掉价值显著高于常规区。"""
+        import random
+        config_path = os.path.join(PROJECT_ROOT, "data", "loot_config.json")
+        lm = LootManager(config_path=config_path)
+        self.assertEqual(lm.extraction_time_limit, 270)
+        self.assertIn("NORMAL", lm.get_zone_info(0, 300)[0])
+        self.assertIn("HIGH-RISK", lm.get_zone_info(1, 300)[0])
+        self.assertIn("EXTREME", lm.get_zone_info(2, 300)[0])
+
+        random.seed(42)
+        s0_avg = sum(lm.roll_loot("enemy", 300, stage_index=0)["value"] for _ in range(400)) / 400.0
+        s2_avg = sum(lm.roll_loot("enemy", 300, stage_index=2)["value"] for _ in range(400)) / 400.0
+        self.assertGreater(s2_avg, s0_avg * 2.0)
+
+    def test_save_manager_level_sequence_validation(self):
+        """验证存档保存/读取 level_sequence、stage_index 与猎犬延迟重生 TTL，并拦截越界值。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sm = SaveManager(save_dir=tmpdir)
+            payload = TestSaveManager._sample_state()
+            payload["level_sequence"] = ["1-2", "1-3", "1-1"]
+            payload["stage_index"] = 1
+            payload["current_level"] = "1-3"
+            payload["level"]["hound"] = {
+                "spawned": False,
+                "x": 0,
+                "y": 0,
+                "hits": 1,
+                "stun_ttl": 0,
+                "pending_respawn_ttl": 1800,
+                "pending_hits": 1,
+            }
+            ok, msg = sm.save_slot(1, payload)
+            self.assertTrue(ok, msg)
+            ok_l, loaded, _ = sm.load_slot(1)
+            self.assertTrue(ok_l)
+            self.assertEqual(loaded["level_sequence"], ["1-2", "1-3", "1-1"])
+            self.assertEqual(loaded["stage_index"], 1)
+            self.assertEqual(loaded["level"]["hound"]["pending_respawn_ttl"], 1800)
+
+            bad = TestSaveManager._sample_state()
+            bad["level_sequence"] = ["1-1", "1-2"]
+            bad["stage_index"] = 2
+            ok_bad, _ = sm.save_slot(2, bad)
+            self.assertFalse(ok_bad)
+
+    def test_random_raid_portal_transition_and_final_flag_subprocess(self):
+        """在隔离子进程中验证随机三关序列、前两关传送门继承与最终关终点旗杆。"""
+        import subprocess
+        env = dict(os.environ)
+        env["SDL_VIDEODRIVER"] = "dummy"
+        env["SDL_AUDIODRIVER"] = "dummy"
+        script = "\n".join([
+            "import os, shutil, sys, tempfile, pygame as pg",
+            "sys.path.insert(0, {!r})".format(PROJECT_ROOT),
+            "from data import setup, constants as c",
+            "from data.states import prep_screen, level1",
+            "from data.components.stash_manager import StashManager",
+            "td = tempfile.mkdtemp()",
+            "try:",
+            "    sm = StashManager(os.path.join(td, 'stash.json'))",
+            "    sm.load()",
+            "    sm.record_run(10000, True)",
+            "    ps = prep_screen.PrepState()",
+            "    ps.stash_manager = sm",
+            "    seqs = []",
+            "    for _ in range(5):",
+            "        p = {c.COIN_TOTAL:0, c.SCORE:0, c.LIVES:3, c.TOP_SCORE:0, c.CURRENT_TIME:0.0, c.LEVEL_STATE:None, c.CAMERA_START_X:0, c.MARIO_DEAD:False}",
+            "        ps.startup(0, p)",
+            "        ps.selected_gear = 2",
+            "        ps._confirm_deploy()",
+            "        seq = p['level_sequence']",
+            "        assert len(seq) == 3 and set(seq) == {'1-1', '1-2', '1-3'}",
+            "        assert p['stage_index'] == 0 and p['current_level'] == seq[0]",
+            "        seqs.append(tuple(seq))",
+            "    lvl = level1.Level1()",
+            "    lvl.save_manager.save_dir = td",
+            "    lvl.startup(1000, ps.persist)",
+            "    assert lvl.overhead_info_display.time == 270",
+            "    assert lvl.is_portal_stage is True and lvl.portal is not None and lvl.flag is None",
+            "    assert lvl.mario.big is True and lvl.mario.fire is True",
+            "    lvl.inventory.add_item({'id':'crown', 'name':'Princess Crown', 'rarity':'mythic', 'value':3500})",
+            "    lvl.update(setup.SCREEN, pg.key.get_pressed(), 1050)",
+            "    assert lvl.hound.spawned is True",
+            "    lvl.overhead_info_display.time = 215",
+            "    lvl.mario.rect.center = lvl.portal.rect.center",
+            "    lvl.get_event(pg.event.Event(pg.KEYDOWN, {'key': pg.K_e, 'mod': 0}))",
+            "    assert lvl.done and lvl.next == c.LOAD_SCREEN and lvl.persist['stage_index'] == 1",
+            "    lvl.done = False",
+            "    lvl.startup(5000, lvl.persist)",
+            "    assert lvl.current_level == seq[1] and lvl.is_portal_stage is True and lvl.portal is not None and lvl.flag is None",
+            "    assert lvl.overhead_info_display.time == 215",
+            "    assert lvl.inventory.get_safe_value() == 3500",
+            "    assert lvl.mario.big is True and lvl.mario.fire is True",
+            "    assert not lvl.hound.spawned and lvl.hound_pending_respawn_at == 7500",
+            "    lvl.update(setup.SCREEN, pg.key.get_pressed(), 6000)",
+            "    assert not lvl.hound.spawned",
+            "    lvl.update(setup.SCREEN, pg.key.get_pressed(), 7600)",
+            "    assert lvl.hound.spawned",
+            "    snap = lvl.export_save_state(7600)",
+            "    assert lvl.save_manager.save_slot(1, snap)[0]",
+            "    lvl.overhead_info_display.time = 180",
+            "    lvl.mario.rect.center = lvl.portal.rect.center",
+            "    lvl.get_event(pg.event.Event(pg.KEYDOWN, {'key': pg.K_UP, 'mod': 0}))",
+            "    assert lvl.done and lvl.persist['stage_index'] == 2",
+            "    lvl.done = False",
+            "    lvl.startup(9000, lvl.persist)",
+            "    assert lvl.current_level == seq[2] and lvl.is_portal_stage is False and lvl.portal is None and lvl.flag is not None",
+            "    assert lvl.overhead_info_display.time == 180 and lvl.inventory.get_safe_value() == 3500",
+            "    lvl.flag_timer = 9000",
+            "    lvl.current_time = 11500",
+            "    lvl.end_game()",
+            "    assert lvl.next == c.RESULT_SCREEN and lvl.persist['extraction_result']['success'] is True",
+            "    assert lvl.persist['extraction_result']['bonus_amount'] == 700",
+            "    ok_l, loaded, _ = lvl.save_manager.load_slot(1)",
+            "    assert ok_l",
+            "    lvl.restore_save_state(loaded, 12000)",
+            "    assert lvl.stage_index == 1 and lvl.current_level == seq[1] and lvl.portal is not None and lvl.flag is None",
+            "    print('RANDOM_RAID_PORTAL_E2E_OK', len(set(seqs)))",
+            "finally:",
+            "    shutil.rmtree(td, ignore_errors=True)",
+        ])
+        out = subprocess.check_output([sys.executable, "-B", "-c", script], cwd=PROJECT_ROOT, env=env, text=True)
+        self.assertIn("RANDOM_RAID_PORTAL_E2E_OK", out)
+        self.assertNotIn("data.setup", sys.modules)
+
+
+class TestLevelSelectScreen(unittest.TestCase):
+    """测试经典模式关卡选择界面 LevelSelectState 与主菜单/过场/连关路由。"""
+
+    def test_level_select_keyboard_selection_and_cancel(self):
+        """验证 UP/DOWN、数字键 1-3 选择、ENTER 初始化经典模式与 ESC 返回主菜单（无 data.setup 依赖）。"""
+        import pygame as pg
+        from data import constants as c
+        from data.states.level_select_screen import LevelSelectState
+
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        pg.init()
+        try:
+            ls = LevelSelectState()
+            persist = {
+                c.COIN_TOTAL: 25,
+                c.SCORE: 9999,
+                c.LIVES: 1,
+                c.TOP_SCORE: 12345,
+                c.CURRENT_TIME: 5000.0,
+                c.LEVEL_STATE: c.FROZEN,
+                c.CAMERA_START_X: 400,
+                c.MARIO_DEAD: True,
+                "game_mode": "extraction",
+                "current_level": "1-1",
+                "carry_big": True,
+                "carry_fire": True,
+                "level_sequence": ["1-3", "1-1", "1-2"],
+                "stage_index": 2,
+                "pending_save_data": {"dummy": 1},
+            }
+            ls.startup(100, persist)
+            ls._wait_key_release = False
+            self.assertEqual(ls.cursor_index, 0)
+
+            # 方向键循环选择：0 -> 2 -> 0 -> 1
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_UP, "mod": 0}))
+            self.assertEqual(ls.cursor_index, 2)
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_DOWN, "mod": 0}))
+            self.assertEqual(ls.cursor_index, 0)
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_2, "mod": 0}))
+            self.assertEqual(ls.cursor_index, 1)
+
+            # 离屏绘制不报错
+            surf = pg.Surface(c.SCREEN_SIZE)
+            ls.update(surf, pg.key.get_pressed(), 120)
+
+            # 确认进入 1-2：应干净重置经典数据并保留 TOP_SCORE
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_RETURN, "mod": 0}))
+            self.assertTrue(ls.done)
+            self.assertEqual(ls.next, c.LOAD_SCREEN)
+            self.assertEqual(persist["game_mode"], "classic")
+            self.assertEqual(persist["current_level"], "1-2")
+            self.assertEqual(persist[c.LIVES], 3)
+            self.assertEqual(persist[c.SCORE], 0)
+            self.assertEqual(persist[c.COIN_TOTAL], 0)
+            self.assertEqual(persist[c.TOP_SCORE], 12345)
+            self.assertEqual(persist[c.CAMERA_START_X], 0)
+            self.assertFalse(persist[c.MARIO_DEAD])
+            self.assertNotIn("carry_fire", persist)
+            self.assertNotIn("level_sequence", persist)
+            self.assertNotIn("pending_save_data", persist)
+
+            # 按 3 选中后按 ESC 取消返回主菜单
+            ls.startup(200, persist)
+            ls._wait_key_release = False
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_3, "mod": 0}))
+            self.assertEqual(ls.cursor_index, 2)
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_ESCAPE, "mod": 0}))
+            self.assertTrue(ls.done)
+            self.assertEqual(ls.next, c.MAIN_MENU)
+
+            # 按 SPACE 也能确认进入 1-3
+            ls.startup(300, persist)
+            ls._wait_key_release = False
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_3, "mod": 0}))
+            ls.get_event(pg.event.Event(pg.KEYDOWN, {"key": pg.K_SPACE, "mod": 0}))
+            self.assertTrue(ls.done)
+            self.assertEqual(ls.next, c.LOAD_SCREEN)
+            self.assertEqual(persist["current_level"], "1-3")
+        finally:
+            self.assertNotIn("data.setup", sys.modules)
+
+    def test_classic_level_select_routing_and_load_screen_subprocess(self):
+        """在隔离子进程中验证主菜单路由、LoadScreen 动态 WORLD 编号及从 1-2 直通 1-3 胜利结算。"""
+        import subprocess
+        env = dict(os.environ)
+        env["SDL_VIDEODRIVER"] = "dummy"
+        env["SDL_AUDIODRIVER"] = "dummy"
+        script = "\n".join([
+            "import sys, pygame as pg",
+            "sys.path.insert(0, {!r})".format(PROJECT_ROOT),
+            "from data import setup, constants as c",
+            "from data.states import main_menu, level_select_screen, load_screen, level1, result_screen",
+            "menu = main_menu.Menu()",
+            "menu._wait_key_release = False",
+            "# CLASSIC MODE -> START GAME 进入 LEVEL_SELECT",
+            "assert menu.game_info['game_mode'] == 'classic'",
+            "menu.get_event(pg.event.Event(pg.KEYDOWN, {'key': pg.K_RETURN, 'mod': 0}))",
+            "assert menu.done and menu.next == c.LEVEL_SELECT",
+            "# EXTRACTION MODE -> START GAME 仍进入 PREP_SCREEN",
+            "menu.done = False",
+            "menu.game_info['game_mode'] = 'extraction'",
+            "menu.get_event(pg.event.Event(pg.KEYDOWN, {'key': pg.K_RETURN, 'mod': 0}))",
+            "assert menu.done and menu.next == c.PREP_SCREEN",
+            "# 从关卡选择页选 1-2 -> LoadScreen 顶部与中心均显示 1-2 -> 进入 Level1(1-2)",
+            "menu.game_info['game_mode'] = 'classic'",
+            "ls = level_select_screen.LevelSelectState()",
+            "ls.startup(100, menu.persist)",
+            "ls._wait_key_release = False",
+            "ls.get_event(pg.event.Event(pg.KEYDOWN, {'key': pg.K_2, 'mod': 0}))",
+            "ls.get_event(pg.event.Event(pg.KEYDOWN, {'key': pg.K_RETURN, 'mod': 0}))",
+            "assert ls.done and ls.next == c.LOAD_SCREEN and ls.persist['current_level'] == '1-2'",
+            "ld = load_screen.LoadScreen()",
+            "ld.startup(200, ls.persist)",
+            "assert ld.overhead_info._get_level_label() == '1-2'",
+            "assert len(ld.overhead_info.center_labels[1]) == 3",
+            "assert ld.overhead_info.center_labels[1][2].image == ld.overhead_info.image_dict['2']",
+            "assert ld.overhead_info.stage_label[2].image == ld.overhead_info.image_dict['2']",
+            "lvl = level1.Level1()",
+            "lvl.startup(300, ld.persist)",
+            "assert lvl.current_level == '1-2' and lvl.overhead_info_display._get_level_label() == '1-2'",
+            "# 1-2 通关后推进 1-3",
+            "lvl.flag_timer = 1000; lvl.current_time = 3500; lvl.end_game()",
+            "assert lvl.done and lvl.next == c.LOAD_SCREEN and lvl.persist['current_level'] == '1-3'",
+            "ld.startup(4000, lvl.persist)",
+            "assert ld.overhead_info.center_labels[1][2].image == ld.overhead_info.image_dict['3']",
+            "lvl.done = False; lvl.startup(4500, ld.persist)",
+            "assert lvl.current_level == '1-3'",
+            "# 1-3 通关后进 GAME_OVER -> RESULT_SCREEN（classic_cleared=True）",
+            "lvl.flag_timer = 5000; lvl.current_time = 7500; lvl.end_game()",
+            "assert lvl.done and lvl.next == c.GAME_OVER and lvl.persist['classic_cleared'] is True",
+            "rs = result_screen.ResultState()",
+            "rs.startup(8000, lvl.persist)",
+            "assert rs.game_mode == 'classic' and rs.classic_summary['cleared'] is True",
+            "print('LEVEL_SELECT_E2E_OK')",
+        ])
+        out = subprocess.check_output([sys.executable, "-B", "-c", script], cwd=PROJECT_ROOT, env=env, text=True)
+        self.assertIn("LEVEL_SELECT_E2E_OK", out)
+        self.assertNotIn("data.setup", sys.modules)
+
+    def test_fire_mario_hit_enemy_on_portal_stage_subprocess(self):
+        """回归测试：摸金模式传送门关卡（self.flag=None）下火焰花碰怪降级不崩溃。"""
+        import subprocess
+        env = dict(os.environ)
+        env["SDL_VIDEODRIVER"] = "dummy"
+        env["SDL_AUDIODRIVER"] = "dummy"
+        script = "\n".join([
+            "import sys, pygame as pg",
+            "sys.path.insert(0, {!r})".format(PROJECT_ROOT),
+            "from data import setup, constants as c",
+            "from data.states import level1",
+            "from data.components import enemies",
+            "persist = {",
+            "    c.COIN_TOTAL: 0, c.SCORE: 0, c.LIVES: 1, c.TOP_SCORE: 0,",
+            "    c.CURRENT_TIME: 0.0, c.LEVEL_STATE: None, c.CAMERA_START_X: 0,",
+            "    c.MARIO_DEAD: False, 'game_mode': 'extraction',",
+            "    'level_sequence': ['1-1', '1-2', '1-3'], 'stage_index': 0,",
+            "    'current_level': '1-1', 'loadout_big': True, 'loadout_fire': True,",
+            "    'safe_capacity': 1, 'loadout_cost': 1200,",
+            "}",
+            "lvl = level1.Level1()",
+            "lvl.startup(1000, persist)",
+            "assert lvl.is_portal_stage is True and lvl.flag is None",
+            "assert lvl.mario.big is True and lvl.mario.fire is True",
+            "# 放置一只板栗仔与火焰马里奥侧面碰撞，触发 BIG_TO_SMALL -> FROZEN -> check_flag()",
+            "g = enemies.Goomba(y=lvl.mario.rect.bottom, x=lvl.mario.rect.centerx, direction=c.LEFT, name='goomba')",
+            "g.rect.midbottom = (lvl.mario.rect.centerx + 4, lvl.mario.rect.bottom)",
+            "lvl.enemy_group.add(g)",
+            "lvl.mario_and_enemy_group.add(g)",
+            "keys = pg.key.get_pressed()",
+            "t = 1050",
+            "lvl.update(setup.SCREEN, keys, t)",
+            "assert lvl.mario.state == c.BIG_TO_SMALL, f'state={lvl.mario.state}'",
+            "t += 20",
+            "lvl.update(setup.SCREEN, keys, t)",
+            "assert lvl.state == c.FROZEN, f'level_state={lvl.state}, mario_state={lvl.mario.state}'",
+            "# 推进过渡帧直至完整降级为小马里奥并恢复 NOT_FROZEN",
+            "for _ in range(90):",
+            "    t += 20",
+            "    lvl.update(setup.SCREEN, keys, t)",
+            "    if lvl.state == c.NOT_FROZEN:",
+            "        break",
+            "assert lvl.state == c.NOT_FROZEN, f'stuck in {lvl.state}'",
+            "assert lvl.mario.big is False and lvl.mario.fire is False",
+            "assert lvl.mario.dead is False",
+            "assert lvl.mario.hurt_invincible is True",
+            "print('FIRE_HIT_PORTAL_STAGE_OK')",
+        ])
+        out = subprocess.check_output([sys.executable, "-B", "-c", script], cwd=PROJECT_ROOT, env=env, text=True)
+        self.assertIn("FIRE_HIT_PORTAL_STAGE_OK", out)
+        self.assertNotIn("data.setup", sys.modules)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

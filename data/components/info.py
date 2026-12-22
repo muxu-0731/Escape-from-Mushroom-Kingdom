@@ -115,6 +115,12 @@ class OverheadInfo(object):
         self.create_label(self.score_images, '000000', 75, 55)
 
 
+    def _get_level_label(self):
+        raw = str(self.game_info.get("current_level", "1-1"))
+        if raw and all(ch in self.image_dict for ch in raw):
+            return raw
+        return "1-1"
+
     def create_info_labels(self):
         """Creates the labels that describe each info"""
         self.mario_label = []
@@ -122,11 +128,11 @@ class OverheadInfo(object):
         self.time_label = []
         self.stage_label = []
 
-
+        lvl_text = self._get_level_label()
         self.create_label(self.mario_label, 'MARIO', 75, 30)
         self.create_label(self.world_label, 'WORLD', 450, 30)
         self.create_label(self.time_label, 'TIME', 625, 30)
-        self.create_label(self.stage_label, '1-1', 472, 55)
+        self.create_label(self.stage_label, lvl_text, 472, 55)
 
         self.label_list = [self.mario_label,
                            self.world_label,
@@ -139,8 +145,9 @@ class OverheadInfo(object):
         world_label = []
         number_label = []
 
+        lvl_text = self._get_level_label()
         self.create_label(world_label, 'WORLD', 280, 200)
-        self.create_label(number_label, '1-1', 430, 200)
+        self.create_label(number_label, lvl_text, 430, 200)
 
         self.center_labels = [world_label, number_label]
 
@@ -346,6 +353,16 @@ class OverheadInfo(object):
         safe_time = max(0, min(999, int(self.time)))
         self.count_down_images = []
         self.create_label(self.count_down_images, str(safe_time).zfill(3), 645, 55)
+
+        # 同步刷新顶部与加载屏的关卡编号（1-1 / 1-2 / 1-3）
+        lvl_text = self._get_level_label()
+        self.stage_label = []
+        self.create_label(self.stage_label, lvl_text, 472, 55)
+        self.label_list[3] = self.stage_label
+        if len(self.center_labels) >= 2:
+            number_label = []
+            self.create_label(number_label, lvl_text, 430, 200)
+            self.center_labels[1] = number_label
 
 
     def draw(self, surface):

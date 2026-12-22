@@ -5,9 +5,11 @@
 """
 
 import os
+import random
 import pygame as pg
 from .. import tools
 from .. import constants as c
+from ..level_configs import STAGE_ORDER
 from ..components.stash_manager import StashManager
 
 
@@ -52,6 +54,7 @@ class PrepState(tools._State):
         self.stash_data = StashManager.default_data()
         self.cursor_index = 0
         self.selected_gear = 0
+        self._gear_explicitly_chosen = False
         self.safe_expanded = False
         self.status_msg = ""
         self.status_is_error = False
@@ -83,6 +86,7 @@ class PrepState(tools._State):
         self.stash_data, load_msg = self.stash_manager.load()
         self.cursor_index = 0
         self.selected_gear = 0
+        self._gear_explicitly_chosen = False
         self.safe_expanded = False
         self.status_msg = load_msg if "Reset" in load_msg or "Initialized" in load_msg else ""
         self.status_is_error = "Corrupted" in load_msg or "Error" in load_msg
@@ -120,6 +124,9 @@ class PrepState(tools._State):
             self.cursor_index = 3
             self._toggle_row(3)
         elif key in (pg.K_RETURN, pg.K_KP_ENTER):
+            # 防误操作：若玩家只用上下键把光标移到了蘑菇/火焰花行就按回车，未按过 SPACE/1-3 时自动装备该行
+            if not getattr(self, "_gear_explicitly_chosen", False) and self.cursor_index in (1, 2):
+                self.selected_gear = self.cursor_index
             self._confirm_deploy()
         elif key == pg.K_ESCAPE:
             self.next = c.MAIN_MENU
@@ -129,6 +136,7 @@ class PrepState(tools._State):
         self.status_msg = ""
         if 0 <= row_idx <= 2:
             self.selected_gear = row_idx
+            self._gear_explicitly_chosen = True
         elif row_idx == 3:
             self.safe_expanded = not self.safe_expanded
 
@@ -152,17 +160,32 @@ class PrepState(tools._State):
         self.persist[c.LEVEL_STATE] = None
         self.persist[c.CAMERA_START_X] = 0
         self.persist[c.MARIO_DEAD] = False
+        level_sequence = random.sample(list(STAGE_ORDER), len(STAGE_ORDER))
         self.persist["game_mode"] = "extraction"
-        self.persist["loadout_big"] = bool(gear["big"])
+        self.persist["level_sequence"] = level_sequence
+        self.persist["stage_index"] = 0
+        self.persist["current_level"] = level_sequence[0]
+        self.persist["loadout_big"] = bool(gear["big"]) or bool(gear["fire"])
         self.persist["loadout_fire"] = bool(gear["fire"])
         self.persist["safe_capacity"] = 2 if self.safe_expanded else 1
         self.persist["loadout_cost"] = int(total_cost)
-        self.persist.pop("pending_save_data", None)
-        self.persist.pop("pending_save_msg", None)
-        self.persist.pop("extraction_result", None)
+        for stale_key in (
+            "pending_save_data",
+            "pending_save_msg",
+            "extraction_result",
+            "portal_transition",
+            "carry_inventory",
+            "carry_time",
+            "carry_big",
+            "carry_fire",
+            "carry_hound_spawned",
+            "carry_hound_hits",
+        ):
+            self.persist.pop(stale_key, None)
 
         if getattr(self, "toast", None) is not None:
-            self.toast.show("Deployed! Loadout Cost: ${}".format(total_cost), is_error=False)
+            route = "->".join(level_sequence)
+            self.toast.show("Deployed! {} (${})".format(route, total_cost), is_error=False)
 
         self.next = c.LOAD_SCREEN
         self.done = True

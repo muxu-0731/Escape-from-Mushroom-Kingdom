@@ -46,19 +46,54 @@ class LootHUD(object):
             short = str(name)[:max_len]
         return short[:max_len]
 
-    def draw(self, surface, mario, viewport, inventory, extraction_manager, hound=None, current_time=0):
+    def draw(
+        self,
+        surface,
+        mario,
+        viewport,
+        inventory,
+        extraction_manager,
+        hound=None,
+        current_time=0,
+        stage_index=0,
+        total_stages=3,
+        current_level="1-1",
+        hound_pending_ms=0,
+    ):
         """在主屏上绘制顶部战术区状态、猎犬警报、底部背包栏以及头顶撤离进度条。"""
         self._ensure_fonts()
-        self._draw_top_tactical_bar(surface, mario, inventory, hound, current_time)
+        self._draw_top_tactical_bar(
+            surface,
+            mario,
+            inventory,
+            hound,
+            current_time,
+            stage_index=stage_index,
+            total_stages=total_stages,
+            current_level=current_level,
+            hound_pending_ms=hound_pending_ms,
+        )
         self._draw_hound_alert_banner(surface, hound, current_time)
         self._draw_bottom_inventory_bar(surface, inventory)
         self._draw_extraction_bar(surface, mario, viewport, extraction_manager)
 
-    def _draw_top_tactical_bar(self, surface, mario, inventory, hound=None, current_time=0):
-        """在原有 OverheadInfo 下方绘制危险区域、猎犬状态与携带估值条。"""
-        high_risk = self.loot_manager.is_high_risk(mario.rect.centerx)
-        zone_text = "ZONE: HIGH-RISK" if high_risk else "ZONE: SAFE"
-        zone_color = (255, 110, 90) if high_risk else (110, 245, 145)
+    def _draw_top_tactical_bar(
+        self,
+        surface,
+        mario,
+        inventory,
+        hound=None,
+        current_time=0,
+        stage_index=0,
+        total_stages=3,
+        current_level="1-1",
+        hound_pending_ms=0,
+    ):
+        """在原有 OverheadInfo 下方绘制拼接阶段进度、危险等级、猎犬状态与携带估值条。"""
+        zone_label, zone_color = self.loot_manager.get_zone_info(stage_index, mario.rect.centerx)
+        stage_text = "STAGE {}/{} [{}] | {}".format(
+            int(stage_index) + 1, int(total_stages), current_level, zone_label
+        )
 
         total_val = inventory.get_total_value()
         safe_val = inventory.get_safe_value()
@@ -66,33 +101,39 @@ class LootHUD(object):
         bar_w = surface.get_width() - 24
         bar_h = 26
         bar = pg.Surface((bar_w, bar_h), pg.SRCALPHA)
-        bar.fill((16, 20, 30, 175))
+        bar.fill((16, 20, 30, 180))
         hound_active = hound is not None and hound.spawned
         border_col = (245, 65, 65) if (hound_active and not hound.is_stunned(current_time)) else (
-            (220, 85, 70) if high_risk else (75, 150, 210)
+            (255, 70, 95) if stage_index >= 2 else (
+                (220, 115, 70) if stage_index == 1 else (75, 150, 210)
+            )
         )
         pg.draw.rect(bar, border_col, bar.get_rect(), 1, border_radius=4)
 
-        zone_surf = self._font_md.render(zone_text, True, zone_color)
+        zone_surf = self._font_sm.render(stage_text, True, zone_color)
         total_surf = self._font_md.render("TOTAL: ${}".format(total_val), True, (255, 225, 110))
         safe_surf = self._font_md.render("SAFE: ${}".format(safe_val), True, (255, 195, 65))
 
         if hound_active:
             if hound.is_stunned(current_time):
                 rem_s = hound.get_stun_remaining_ms(current_time) / 1000.0
-                mid_text = "HOUND STUN: {:.1f}s".format(rem_s)
+                mid_text = "HOUND STUN {:.1f}s".format(rem_s)
                 mid_col = (255, 225, 95)
             else:
-                mid_text = "HOUND HUNTING ({}/{})".format(hound.hits, hound.max_hits)
+                mid_text = "HOUND ({}/{})".format(hound.hits, hound.max_hits)
                 mid_col = (255, 95, 95)
+        elif hound_pending_ms > 0:
+            mid_text = "HOUND IN {:.1f}s".format(hound_pending_ms / 1000.0)
+            mid_col = (255, 145, 75)
         else:
             trig = getattr(self.loot_manager, "hound_trigger_value", 2000)
-            mid_text = "C: Shoot | Hound >${}".format(trig)
+            mid_text = "C:Fire | >${}".format(trig)
             mid_col = (175, 210, 235)
         mid_surf = self._font_sm.render(mid_text, True, mid_col)
 
-        bar.blit(zone_surf, (10, 4))
-        mid_x = max(zone_surf.get_width() + 18, (bar_w - mid_surf.get_width()) // 2 - 36)
+        bar.blit(zone_surf, (8, 6))
+        right_edge = bar_w - safe_surf.get_width() - total_surf.get_width() - 26
+        mid_x = max(zone_surf.get_width() + 18, min(right_edge - mid_surf.get_width() - 8, (bar_w - mid_surf.get_width()) // 2 + 24))
         bar.blit(mid_surf, (mid_x, 6))
         bar.blit(safe_surf, (bar_w - safe_surf.get_width() - total_surf.get_width() - 22, 4))
         bar.blit(total_surf, (bar_w - total_surf.get_width() - 10, 4))

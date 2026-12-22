@@ -794,16 +794,51 @@ class Mario(pg.sprite.Sprite):
         self.rect.centerx = centerx
 
 
-    def become_big(self):
+    def apply_big_form(self):
+        """原子化切换为大马里奥形态，同步帧序列、脚底锚点碰撞盒与掩码。"""
+        for frames in self.all_images:
+            for img in frames:
+                img.set_alpha(255)
+        self.in_transition_state = False
+        self.transition_timer = 0
+        self.fire_transition_timer = 0
         self.big = True
+        self.fire = False
         self.right_frames = self.right_big_normal_frames
         self.left_frames = self.left_big_normal_frames
         bottom = self.rect.bottom
         left = self.rect.x
-        image = self.right_frames[0]
-        self.rect = image.get_rect()
+        frame_idx = 0 if self.frame_index >= len(self.right_frames) else self.frame_index
+        self.image = self.right_frames[frame_idx] if self.facing_right else self.left_frames[frame_idx]
+        self.rect = self.image.get_rect()
         self.rect.bottom = bottom
         self.rect.x = left
+        self.mask = pg.mask.from_surface(self.image)
+
+    def apply_fire_form(self):
+        """原子化切换为火焰马里奥形态：强制同时设置 big=True 与 fire=True，对齐脚底碰撞盒。"""
+        for frames in self.all_images:
+            for img in frames:
+                img.set_alpha(255)
+        self.in_transition_state = False
+        self.transition_timer = 0
+        self.fire_transition_timer = 0
+        self.big = True
+        self.fire = True
+        self.allow_fireball = True
+        self.right_frames = self.fire_frames[0]
+        self.left_frames = self.fire_frames[1]
+        bottom = self.rect.bottom
+        left = self.rect.x
+        frame_idx = 0 if self.frame_index >= len(self.right_frames) else self.frame_index
+        self.image = self.right_frames[frame_idx] if self.facing_right else self.left_frames[frame_idx]
+        self.rect = self.image.get_rect()
+        self.rect.bottom = bottom
+        self.rect.x = left
+        self.mask = pg.mask.from_surface(self.image)
+
+    def become_big(self):
+        self.apply_big_form()
 
 
     def changing_to_fire(self):

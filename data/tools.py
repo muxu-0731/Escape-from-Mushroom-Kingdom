@@ -23,7 +23,7 @@ keybinding = {
     'left':pg.K_a,
     'right':pg.K_d,
     'down':pg.K_s,
-    'fireball_shoot':pg.K_c
+    'fireball_shoot':pg.K_f
 }
 
 class Control(object):

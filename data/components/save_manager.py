@@ -57,6 +57,7 @@ class SaveManager(object):
             "slot": slot,
             "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "game_mode": str(payload.get("game_mode", "classic")),
+            "current_level": str(payload.get("current_level", "1-1")),
             "score": int(game_info.get("score", 0)) if self._is_number(game_info.get("score", 0)) else 0,
             "coins": int(game_info.get("coin total", 0)) if self._is_number(game_info.get("coin total", 0)) else 0,
             "lives": int(game_info.get("lives", 0)) if self._is_number(game_info.get("lives", 0)) else 0,
@@ -221,9 +222,21 @@ class SaveManager(object):
             if not self._is_number(powerup.get("x")) or not self._is_number(powerup.get("y")):
                 raise ValueError("Invalid powerup coords")
 
-        # 可选摸金模式字段校验（保持向后兼容经典存档）
+        # 可选摸金模式与多关卡字段校验（保持向后兼容旧版 1-1 经典存档）
         if "game_mode" in data and data["game_mode"] not in ("classic", "extraction"):
             raise ValueError("Invalid game_mode")
+        if "current_level" in data and data["current_level"] not in ("1-1", "1-2", "1-3"):
+            raise ValueError("Invalid current_level")
+        if "level_sequence" in data and data["level_sequence"] is not None:
+            seq = data["level_sequence"]
+            if not isinstance(seq, list) or len(seq) == 0 or not all(s in ("1-1", "1-2", "1-3") for s in seq):
+                raise ValueError("Invalid level_sequence")
+        if "stage_index" in data and data["stage_index"] is not None:
+            sidx = data["stage_index"]
+            if not isinstance(sidx, int) or isinstance(sidx, bool) or sidx < 0:
+                raise ValueError("Invalid stage_index")
+            if "level_sequence" in data and isinstance(data["level_sequence"], list) and sidx >= len(data["level_sequence"]):
+                raise ValueError("stage_index out of range")
         if "inventory" in data and data["inventory"] is not None:
             inv = data["inventory"]
             if not isinstance(inv, dict) or not isinstance(inv.get("backpack", []), list):
@@ -267,3 +280,7 @@ class SaveManager(object):
                     raise ValueError("Invalid level.hound.{}".format(num_k))
             if hound["hits"] < 0 or hound["stun_ttl"] < 0:
                 raise ValueError("Negative level.hound counter")
+            if "pending_respawn_ttl" in hound and (
+                not self._is_number(hound["pending_respawn_ttl"]) or hound["pending_respawn_ttl"] < 0
+            ):
+                raise ValueError("Invalid level.hound.pending_respawn_ttl")

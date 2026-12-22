@@ -40,7 +40,7 @@ class Menu(tools._State):
         self.game_info = persist
         if "game_mode" not in self.game_info:
             self.game_info["game_mode"] = "classic"
-        self.next = c.PREP_SCREEN if self.game_info["game_mode"] == "extraction" else c.LOAD_SCREEN
+        self.next = c.PREP_SCREEN if self.game_info["game_mode"] == "extraction" else c.LEVEL_SELECT
         self.menu_index = 0
         # 若切入主菜单时上一状态的确认键尚未松开，等待松开后再响应，防止连跳
         pressed = pg.key.get_pressed() if pg.get_init() else None
@@ -211,7 +211,7 @@ class Menu(tools._State):
         if self.menu_index == 0:
             self.reset_game_info()
             mode = self.game_info.get("game_mode", "classic")
-            self.next = c.PREP_SCREEN if mode == "extraction" else c.LOAD_SCREEN
+            self.next = c.PREP_SCREEN if mode == "extraction" else c.LEVEL_SELECT
             self.done = True
         elif self.menu_index == 1:
             self.next = c.CONTROLS_SCREEN
@@ -245,6 +245,11 @@ class Menu(tools._State):
                 return
             self.reset_game_info()
             self.persist["game_mode"] = save_data.get("game_mode", "classic")
+            self.persist["current_level"] = save_data.get("current_level", "1-1")
+            if "level_sequence" in save_data:
+                self.persist["level_sequence"] = list(save_data["level_sequence"])
+            if "stage_index" in save_data:
+                self.persist["stage_index"] = int(save_data["stage_index"])
             self.persist["pending_save_data"] = save_data
             self.persist["pending_save_msg"] = msg
             self.next = c.LEVEL1
@@ -288,12 +293,22 @@ class Menu(tools._State):
             "extraction_result",
             "classic_cleared",
             "classic_timeout",
+            "carry_big",
+            "carry_fire",
+            "carry_inventory",
+            "carry_time",
+            "carry_hound_spawned",
+            "carry_hound_hits",
+            "portal_transition",
+            "level_sequence",
+            "stage_index",
             "loadout_big",
             "loadout_fire",
             "safe_capacity",
             "loadout_cost",
         ):
             self.game_info.pop(key, None)
+        self.game_info["current_level"] = "1-1"
 
         self.persist = self.game_info
 

@@ -129,12 +129,22 @@ class ResultState(tools._State):
             "extraction_result",
             "classic_cleared",
             "classic_timeout",
+            "carry_big",
+            "carry_fire",
+            "carry_inventory",
+            "carry_time",
+            "carry_hound_spawned",
+            "carry_hound_hits",
+            "portal_transition",
+            "level_sequence",
+            "stage_index",
             "loadout_big",
             "loadout_fire",
             "safe_capacity",
             "loadout_cost",
         ):
             self.persist.pop(key, None)
+        self.persist["current_level"] = "1-1"
 
     def get_event(self, event):
         """响应结算页按键：传统模式按 ENTER/ESC/BACKSPACE 回主菜单；摸金模式 ENTER 进备战、ESC/BACKSPACE 回主菜单。"""
@@ -174,9 +184,9 @@ class ResultState(tools._State):
         if cleared:
             pg.draw.rect(surface, (22, 46, 34), banner_rect, border_radius=8)
             pg.draw.rect(surface, (95, 235, 145), banner_rect, 2, border_radius=8)
-            title_txt = "WORLD CLEAR - CLASSIC SUMMARY"
+            title_txt = "VICTORY - ALL STAGES CLEARED"
             title_col = (120, 250, 160)
-            sub_txt = "Congratulations! You completed World 1-1"
+            sub_txt = "Congratulations! You cleared World 1-1, 1-2 & 1-3!"
         else:
             pg.draw.rect(surface, (52, 20, 26), banner_rect, border_radius=8)
             pg.draw.rect(surface, (235, 85, 85), banner_rect, 2, border_radius=8)

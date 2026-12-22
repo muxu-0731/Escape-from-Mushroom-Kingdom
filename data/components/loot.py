@@ -16,6 +16,7 @@ DEFAULT_LOOT_CONFIG = {
     "hound_speed": 3.4,
     "hound_max_hits": 3,
     "hound_stun_ms": 5000,
+    "extraction_time_limit": 270,
     "rarities": {
         "common": {"label": "Common", "color": [235, 235, 235]},
         "uncommon": {"label": "Uncommon", "color": [90, 225, 110]},
@@ -59,6 +60,7 @@ class LootManager(object):
         self.hound_speed = max(0.5, float(self.config.get("hound_speed", 3.4)))
         self.hound_max_hits = max(1, int(self.config.get("hound_max_hits", 3)))
         self.hound_stun_ms = max(500, int(self.config.get("hound_stun_ms", 5000)))
+        self.extraction_time_limit = max(30, int(self.config.get("extraction_time_limit", 270)))
 
     def get_hound_config(self):
         """返回猎犬机制相关配置参数字典。"""
@@ -91,12 +93,22 @@ class LootManager(object):
         color = info.get("color", [235, 235, 235])
         return (int(color[0]), int(color[1]), int(color[2]))
 
-    def roll_loot(self, source, spawn_x):
+    def get_zone_info(self, stage_index=0, x=0):
+        """按拼接阶段返回风险等级文案与配色（STAGE 1 NORMAL / STAGE 2 HIGH-RISK / STAGE 3 EXTREME）。"""
+        s_idx = int(stage_index)
+        if s_idx >= 2:
+            return "ZONE: EXTREME", (255, 70, 95)
+        if s_idx == 1 or self.is_high_risk(x):
+            return "ZONE: HIGH-RISK", (255, 130, 80)
+        return "ZONE: NORMAL", (110, 245, 145)
+
+    def roll_loot(self, source, spawn_x, stage_index=0):
         """
-        根据掉落来源与触发点 x 坐标抽取一件战利品字典。
+        根据掉落来源、触发点 x 坐标与拼接阶段（0/1/2）按梯度抽取一件战利品字典。
         source: "brick" | "coin_box" | "enemy" | "enemy_low" | "enemy_high"
         """
-        high_risk = self.is_high_risk(spawn_x)
+        s_idx = max(0, min(2, int(stage_index)))
+        high_risk = self.is_high_risk(spawn_x) or s_idx >= 1
         if source == "enemy":
             table_key = "enemy_high" if high_risk else "enemy_low"
         elif source == "coin_box":
@@ -110,10 +122,32 @@ class LootManager(object):
         for item_id, w in raw_weights.items():
             if item_id in self.items_by_id and w > 0:
                 item = self.items_by_id[item_id]
-                # 高危区普通砖块也提升紫/金/大红掉率
+                rarity = item.get("rarity", "common")
                 effective_w = float(w)
-                if high_risk and table_key == "brick" and item.get("rarity") in ("rare", "epic", "legendary", "mythic"):
-                    effective_w *= 3.0
+
+                if s_idx == 0:
+                    if high_risk and table_key == "brick" and rarity in ("rare", "epic", "legendary", "mythic"):
+                        effective_w *= 2.5
+                elif s_idx == 1:
+                    if rarity in ("common", "uncommon"):
+                        effective_w *= 0.65
+                    elif rarity in ("rare", "epic"):
+                        effective_w *= 1.6
+                    elif rarity in ("legendary", "mythic"):
+                        effective_w *= 2.0
+                else:
+                    # STAGE 3 EXTREME：极危核心区大幅提高紫/金/大红掉率
+                    if rarity in ("common", "uncommon"):
+                        effective_w *= 0.3
+                    elif rarity == "rare":
+                        effective_w *= 1.1
+                    elif rarity == "epic":
+                        effective_w *= 2.5
+                    elif rarity == "legendary":
+                        effective_w *= 3.5
+                    elif rarity == "mythic":
+                        effective_w *= 4.8
+
                 candidates.append(item)
                 weights.append(effective_w)
 

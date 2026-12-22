@@ -3,6 +3,7 @@
   "hound_speed": 3.4,
   "hound_max_hits": 3,
   "hound_stun_ms": 5000,
+  "extraction_time_limit": 270,
   "rarities": {
     "common": {
       "label": "Common",
