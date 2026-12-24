@@ -252,17 +252,20 @@ def render_level_background(cfg, tile_set_surface=None):
             else:
                 _draw_bridge_platform(surface, g_rect, world_bottom=height)
 
-        # 暖褐台阶
+        # 暖褐台阶与浮空岛屿
         for s_rect in cfg.get("steps", []):
-            _tile_rect_pattern(
-                surface,
-                s_rect,
-                base_col=(162, 92, 48),
-                mortar_col=(66, 32, 18),
-                hi_col=(234, 162, 92),
-                tile_w=43,
-                tile_h=43,
-            )
+            if s_rect[2] >= 120 and s_rect[3] <= 30:
+                _draw_bridge_platform(surface, s_rect, world_bottom=s_rect[1] + s_rect[3] + 10)
+            else:
+                _tile_rect_pattern(
+                    surface,
+                    s_rect,
+                    base_col=(162, 92, 48),
+                    mortar_col=(66, 32, 18),
+                    hi_col=(234, 162, 92),
+                    tile_w=43,
+                    tile_h=43,
+                )
 
         # 绿色水管（带暖金反光边缘）
         for p_rect in cfg.get("pipes", []):

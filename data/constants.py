@@ -117,6 +117,9 @@ FIREBALL = 'fireball'
 
 GOOMBA = 'goomba'
 KOOPA = 'koopa'
+PIRANHA_PLANT = 'piranha_plant'
+HOPPING_KOOPA = 'hopping_koopa'
+SPINY = 'spiny'
 
 #LEVEL STATES
 

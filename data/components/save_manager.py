@@ -269,6 +269,8 @@ class SaveManager(object):
                     raise ValueError("Invalid loot_item entry")
         if "dropped_bricks" in level and not isinstance(level["dropped_bricks"], list):
             raise ValueError("Invalid level.dropped_bricks")
+        if "moving_platforms" in level and not isinstance(level["moving_platforms"], list):
+            raise ValueError("Invalid level.moving_platforms")
         if "hound" in level and level["hound"] is not None:
             hound = level["hound"]
             if not isinstance(hound, dict):

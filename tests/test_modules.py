@@ -889,5 +889,126 @@ class TestLevelSelectScreen(unittest.TestCase):
         self.assertNotIn("data.setup", sys.modules)
 
 
+class TestNewEnemiesAndPowerupFixes(unittest.TestCase):
+    """验证道具离屏保留、火焰花直接变身、3 种新怪物、移动平台及三关存档兼容。"""
+
+    def test_moving_platform_patrol_and_serialization(self):
+        """验证 MovingPlatform 往返位移 (dx/dy) 及存档导出/还原（无 data.setup 依赖）。"""
+        from data.components.moving_platform import MovingPlatform
+
+        plat = MovingPlatform(x=100, y=300, width=80, height=18, axis="x", travel=10, speed=4.0, platform_index=2)
+        plat.update()
+        self.assertEqual(plat.dx, 4)
+        self.assertEqual(plat.rect.left, 104)
+        snap = plat.export_save_state()
+        for _ in range(2):
+            plat.update()
+        self.assertEqual(plat.direction, -1)
+        self.assertEqual(plat.rect.left, 110)
+        plat.restore_save_state(snap)
+        self.assertEqual(plat.rect.left, 104)
+        self.assertEqual(plat.direction, 1)
+
+    def test_level_configs_piranha_never_on_extraction_pipes(self):
+        """验证 1-1/1-2/1-3 中食人花严禁挂载在撤离水管索引 2 与 4 上。"""
+        from data.level_configs import get_level_config
+
+        for lid in ("1-1", "1-2", "1-3"):
+            cfg = get_level_config(lid)
+            for pidx in cfg.get("piranha_plants", []):
+                self.assertNotIn(pidx, (2, 4), f"{lid} put piranha on extraction pipe {pidx}")
+
+    def test_powerups_fireflower_enemies_and_save_subprocess(self):
+        """隔离子进程端到端验证：道具离屏保留/火球照常销毁、小马里奥吃火焰花直变、新怪物行为与三关存档往返。"""
+        import subprocess
+        env = dict(os.environ)
+        env["SDL_VIDEODRIVER"] = "dummy"
+        env["SDL_AUDIODRIVER"] = "dummy"
+        script = "\n".join([
+            "import os, shutil, sys, tempfile, pygame as pg",
+            "sys.path.insert(0, {!r})".format(PROJECT_ROOT),
+            "from data import setup, constants as c",
+            "from data.states import level1",
+            "from data.components import powerups, enemies",
+            "td = tempfile.mkdtemp()",
+            "try:",
+            "    for lid in ('1-1', '1-2', '1-3'):",
+            "        p = {c.COIN_TOTAL:0, c.SCORE:0, c.LIVES:3, c.TOP_SCORE:0, c.CURRENT_TIME:0.0, c.LEVEL_STATE:None, c.CAMERA_START_X:0, c.MARIO_DEAD:False, 'game_mode':'extraction', 'level_sequence':['1-1','1-2','1-3'], 'stage_index':('1-1','1-2','1-3').index(lid), 'current_level':lid}",
+            "        lvl = level1.Level1()",
+            "        lvl.save_manager.save_dir = td",
+            "        lvl.startup(1000, p)",
+            "        # 摸金模式下食人花绝不在索引 2 / 4 撤离水管上",
+            "        for pl in lvl.piranha_group:",
+            "            assert pl.pipe_index not in (2, 4)",
+            "        if lid == '1-1':",
+            "            # 1. 小马里奥拾取火焰花立即直接变身 big=True & fire=True，且底边锚点不变",
+            "            old_bottom = lvl.mario.rect.bottom",
+            "            assert lvl.mario.big is False and lvl.mario.fire is False",
+            "            fl = powerups.FireFlower(lvl.mario.rect.centerx, lvl.mario.rect.y)",
+            "            lvl.powerup_group.add(fl)",
+            "            lvl._collect_powerup(fl)",
+            "            assert lvl.mario.big is True and lvl.mario.fire is True",
+            "            assert lvl.mario.rect.bottom == old_bottom",
+            "            # 显式火焰花宝箱在降级小马里奥后仍保留 FIREFLOWER",
+            "            lvl.convert_fireflowers_to_mushrooms()",
+            "            explicit_boxes = [b for b in lvl.coin_box_group if getattr(b, '_explicit_fireflower', False)]",
+            "            assert len(explicit_boxes) >= 1 and all(b.contents == c.FIREFLOWER for b in explicit_boxes)",
+            "            # 2. 道具在当前 viewport 左侧/右侧但处于关卡世界内不被销毁；掉坑或越世界才销毁",
+            "            lvl.viewport.x = 2000",
+            "            m_keep = powerups.Mushroom(300, 400)",
+            "            m_keep.state = c.SLIDE",
+            "            f_keep = powerups.FireFlower(400, 400)",
+            "            s_keep = powerups.Star(500, 400)",
+            "            s_keep.state = c.BOUNCE",
+            "            m_pit = powerups.Mushroom(300, c.SCREEN_HEIGHT + 150)",
+            "            lvl.powerup_group.add(m_keep, f_keep, s_keep, m_pit)",
+            "            lvl.delete_if_out_of_world(m_keep); lvl.delete_if_out_of_world(f_keep)",
+            "            lvl.delete_if_out_of_world(s_keep); lvl.delete_if_out_of_world(m_pit)",
+            "            assert m_keep in lvl.powerup_group and f_keep in lvl.powerup_group and s_keep in lvl.powerup_group",
+            "            assert m_pit not in lvl.powerup_group",
+            "            # 3. FireBall 离开 viewport 依然立即销毁释放名额",
+            "            fb = powerups.FireBall(lvl.viewport.right + 40, 300, True)",
+            "            lvl.powerup_group.add(fb)",
+            "            fb.update(lvl.game_info, lvl.viewport)",
+            "            assert fb not in lvl.powerup_group",
+            "            # 4. HoppingKoopa 踩踏一次失翅变为普通行走红乌龟",
+            "            hk = enemies.HoppingKoopa(y=538, x=2200, has_wings=True)",
+            "            lvl.enemy_group.add(hk)",
+            "            lvl.mario.y_vel = 5",
+            "            lvl.adjust_mario_for_y_enemy_collisions(hk)",
+            "            assert hk.has_wings is False and hk in lvl.enemy_group",
+            "            # 5. Spiny 不可踩踏 -> 火焰马里奥降级（不直接消灭 Spiny）",
+            "            sp = enemies.Spiny(y=538, x=2400)",
+            "            lvl.enemy_group.add(sp)",
+            "            lvl.mario.invincible = False; lvl.mario.big = True; lvl.mario.fire = True; lvl.mario.hurt_invincible = False",
+            "            lvl.adjust_mario_for_y_enemy_collisions(sp)",
+            "            assert lvl.mario.state == c.BIG_TO_SMALL and sp in lvl.enemy_group",
+            "            # 6. PiranhaPlant 不可踩踏且贴管口不探头",
+            "            pl = enemies.PiranhaPlant(pipe_centerx=3000, pipe_top=450, pipe_width=83, pipe_index=3)",
+            "            assert pl._is_mario_blocking(pg.Rect(2990, 400, 30, 40)) is True",
+            "            assert pl.can_stomp is False",
+            "        # 7. 新怪物与移动平台存档导出/恢复校验（覆盖 1-2/1-3 移动平台）",
+            "        if lid in ('1-2', '1-3'):",
+            "            assert len(lvl.moving_platform_group) >= 2",
+            "            for plat in lvl.moving_platform_group: plat.update()",
+            "        hk_s = enemies.HoppingKoopa(y=538, x=600, has_wings=True)",
+            "        sp_s = enemies.Spiny(y=538, x=700)",
+            "        lvl.enemy_group.add(hk_s, sp_s)",
+            "        snap = lvl.export_save_state(1500)",
+            "        assert lvl.save_manager.save_slot(1, snap)[0], lvl.save_manager.save_slot(1, snap)[1]",
+            "        ok_l, loaded, msg_l = lvl.save_manager.load_slot(1)",
+            "        assert ok_l, msg_l",
+            "        lvl.restore_save_state(loaded, 2000)",
+            "        names = {e.name for e in lvl.enemy_group}",
+            "        assert c.HOPPING_KOOPA in names and c.SPINY in names",
+            "    print('NEW_ENEMIES_AND_POWERUPS_E2E_OK')",
+            "finally:",
+            "    shutil.rmtree(td, ignore_errors=True)",
+        ])
+        out = subprocess.check_output([sys.executable, "-B", "-c", script], cwd=PROJECT_ROOT, env=env, text=True)
+        self.assertIn("NEW_ENEMIES_AND_POWERUPS_E2E_OK", out)
+        self.assertNotIn("data.setup", sys.modules)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -23,6 +23,7 @@ from .. components.extraction import ExtractionManager
 from .. components.loot_hud import LootHUD
 from .. components.hound import Hound
 from .. components.portal import Portal
+from .. components.moving_platform import MovingPlatform
 from .. level_configs import STAGE_ORDER, get_level_config, get_next_level
 from .. level_renderer import render_level_background
 
@@ -98,6 +99,7 @@ class Level1(tools._State):
         self.setup_ground()
         self.setup_pipes()
         self.setup_steps()
+        self.setup_moving_platforms()
         self.setup_bricks()
         self.setup_coin_boxes()
         self.setup_flag_pole()
@@ -277,6 +279,27 @@ class Level1(tools._State):
         ]
         self.step_group = pg.sprite.Group(*step_list)
 
+    def setup_moving_platforms(self):
+        """按当前关卡配置创建水平往返/垂直升降移动平台。"""
+        theme = self.level_cfg.get("theme", "sunset")
+        plats = []
+        for idx, pcfg in enumerate(self.level_cfg.get("moving_platforms", [])):
+            plat = MovingPlatform(
+                x=pcfg["x"],
+                y=pcfg["y"],
+                width=pcfg.get("width", 90),
+                height=pcfg.get("height", 18),
+                axis=pcfg.get("axis", "x"),
+                travel=pcfg.get("travel", 120),
+                speed=pcfg.get("speed", 1.6),
+                direction=pcfg.get("direction", 1),
+                theme=theme,
+                platform_index=idx,
+            )
+            plats.append(plat)
+        self.initial_moving_platforms = plats
+        self.moving_platform_group = pg.sprite.Group(*plats)
+
 
     def setup_bricks(self):
         """按当前关卡配置创建可击碎/含道具砖块并分配唯一 spawn_index。"""
@@ -294,6 +317,7 @@ class Level1(tools._State):
                 sp = bricks.Brick(bx, by)
             sp.spawn_index = idx
             sp.loot_dropped = False
+            sp._explicit_fireflower = (contents == c.FIREFLOWER)
             brick_list.append(sp)
         self.initial_bricks = brick_list
         self.brick_group = pg.sprite.Group(*brick_list)
@@ -306,6 +330,7 @@ class Level1(tools._State):
             target_group = self.coin_group if contents == c.COIN else self.powerup_group
             box = coin_box.Coin_box(cx, cy, contents, target_group)
             box.spawn_index = idx
+            box._explicit_fireflower = (contents == c.FIREFLOWER)
             coin_box_list.append(box)
         self.initial_coin_boxes = coin_box_list
         self.coin_box_group = pg.sprite.Group(*coin_box_list)
@@ -339,17 +364,40 @@ class Level1(tools._State):
         self.flag_pole_group = pg.sprite.Group(self.flag, finial, *poles)
 
 
+    def _create_enemy(self, e_type, y_bottom, x=0, direction=c.LEFT):
+        """按怪物类型常量实例化对应敌怪对象。"""
+        if e_type == c.KOOPA:
+            return enemies.Koopa(y=y_bottom, x=x, direction=direction)
+        if e_type == c.HOPPING_KOOPA:
+            return enemies.HoppingKoopa(y=y_bottom, x=x, direction=direction, has_wings=True)
+        if e_type == c.SPINY:
+            return enemies.Spiny(y=y_bottom, x=x, direction=direction)
+        return enemies.Goomba(y=y_bottom, x=x, direction=direction)
+
     def setup_enemies(self):
-        """按当前关卡配置创建分段敌人编队列表。"""
+        """按当前关卡配置创建分段敌人编队与非撤离水管食人花。"""
         self.enemy_group_list = []
         for _spawn_x, specs in self.level_cfg.get("enemies", []):
             grp = pg.sprite.Group()
             for e_type, y_bottom in specs:
-                if e_type == c.KOOPA:
-                    grp.add(enemies.Koopa(y=y_bottom))
-                else:
-                    grp.add(enemies.Goomba(y=y_bottom))
+                grp.add(self._create_enemy(e_type, y_bottom))
             self.enemy_group_list.append(grp)
+
+        # 在非撤离装饰水管口挂载食人花（双重保险：严禁出现在摸金模式第 3/5 根撤离水管索引 2, 4）
+        self.piranha_group = pg.sprite.Group()
+        sorted_pipes = sorted(self.pipe_group.sprites(), key=lambda sp: sp.rect.x)
+        forbidden = {2, 4} if self.is_extraction_mode() else set()
+        for pipe_idx in self.level_cfg.get("piranha_plants", []):
+            if pipe_idx in forbidden or not (0 <= pipe_idx < len(sorted_pipes)):
+                continue
+            p_sprite = sorted_pipes[pipe_idx]
+            plant = enemies.PiranhaPlant(
+                pipe_centerx=p_sprite.rect.centerx,
+                pipe_top=p_sprite.rect.top,
+                pipe_width=p_sprite.rect.width,
+                pipe_index=pipe_idx,
+            )
+            self.piranha_group.add(plant)
 
 
     def setup_mario(self):
@@ -391,6 +439,7 @@ class Level1(tools._State):
 
         self.mario_and_enemy_group = pg.sprite.Group(self.mario,
                                                      self.enemy_group)
+        self._mario_platform = None
 
 
     def update(self, surface, keys, current_time):
@@ -460,7 +509,10 @@ class Level1(tools._State):
             self.check_to_add_flag_score()
         self.flag_pole_group.update()
         self.check_points_check()
+        self.moving_platform_group.update()
+        self._carry_mario_on_platforms()
         self.enemy_group.update(self.game_info)
+        self.piranha_group.update(self.game_info, self.mario.rect)
         self.sprites_about_to_die_group.update(self.game_info, self.viewport)
         self.shell_group.update(self.game_info)
         self.brick_group.update()
@@ -482,7 +534,7 @@ class Level1(tools._State):
             return
 
         solid_group = pg.sprite.Group(
-            self.ground_step_pipe_group, self.brick_group, self.coin_box_group
+            self.ground_step_pipe_group, self.brick_group, self.coin_box_group, self.moving_platform_group
         )
         self.loot_group.update(solid_group, self.viewport, self.level_rect.w)
 
@@ -848,6 +900,11 @@ class Level1(tools._State):
         coin_box = pg.sprite.spritecollideany(self.mario, self.coin_box_group)
         brick = pg.sprite.spritecollideany(self.mario, self.brick_group)
         enemy = pg.sprite.spritecollideany(self.mario, self.enemy_group)
+        if enemy is None:
+            for plant in self.piranha_group:
+                if plant.is_exposed() and pg.sprite.collide_rect(self.mario, plant):
+                    enemy = plant
+                    break
         shell = pg.sprite.spritecollideany(self.mario, self.shell_group)
         powerup = pg.sprite.spritecollideany(self.mario, self.powerup_group)
 
@@ -861,81 +918,105 @@ class Level1(tools._State):
             self.adjust_mario_for_x_collisions(collider)
 
         elif enemy:
-            if self.mario.invincible:
-                setup.SFX['kick'].play()
-                self.game_info[c.SCORE] += 100
-                self.moving_score_list.append(
-                    score.Score(self.mario.rect.right - self.viewport.x,
-                                self.mario.rect.y, 100))
-                enemy.kill()
-                enemy.start_death_jump(c.RIGHT)
-                self.sprites_about_to_die_group.add(enemy)
-                self._spawn_loot_at("enemy", enemy.rect.centerx, enemy.rect.top)
-            elif self.mario.big:
-                setup.SFX['pipe'].play()
-                self.mario.fire = False
-                self.mario.y_vel = -1
-                self.mario.state = c.BIG_TO_SMALL
-                self.convert_fireflowers_to_mushrooms()
-            elif self.mario.hurt_invincible:
-                pass
-            else:
-                self.mario.start_death_jump(self.game_info)
-                self.state = c.FROZEN
+            self._handle_mario_enemy_contact(enemy)
 
         elif shell:
             self.adjust_mario_for_x_shell_collisions(shell)
 
         elif powerup:
-            if powerup.name == c.STAR:
-                self.game_info[c.SCORE] += 1000
+            self._collect_powerup(powerup)
 
-                self.moving_score_list.append(
-                    score.Score(self.mario.rect.centerx - self.viewport.x,
-                                self.mario.rect.y, 1000))
-                self.mario.invincible = True
-                self.mario.invincible_start_timer = self.current_time
-            elif powerup.name == c.MUSHROOM:
-                setup.SFX['powerup'].play()
-                self.game_info[c.SCORE] += 1000
-                self.moving_score_list.append(
-                    score.Score(self.mario.rect.centerx - self.viewport.x,
-                                self.mario.rect.y - 20, 1000))
+    def _carry_mario_on_platforms(self):
+        """若马里奥站立在移动平台上，则同步跟随平台像素增量 (dx, dy) 位移，防止滑落与穿模。"""
+        plat = getattr(self, "_mario_platform", None)
+        if plat is None or plat not in self.moving_platform_group:
+            self._mario_platform = None
+            return
+        if self.mario.dead or self.mario.state == c.JUMP or self.mario.y_vel < 0:
+            self._mario_platform = None
+            return
+        horiz_ok = (
+            self.mario.rect.right > plat.rect.left + 2
+            and self.mario.rect.left < plat.rect.right - 2
+        )
+        old_top = plat.rect.top - plat.dy
+        vert_ok = abs(self.mario.rect.bottom - old_top) <= 6 or abs(self.mario.rect.bottom - plat.rect.top) <= 6
+        if horiz_ok and vert_ok:
+            self.mario.rect.x += plat.dx
+            self.mario.rect.x = max(0, min(self.level_rect.w - self.mario.rect.width, self.mario.rect.x))
+            self.mario.rect.bottom = plat.rect.top
+            self.mario.y_vel = 0
+        else:
+            self._mario_platform = None
 
-                self.mario.y_vel = -1
-                self.mario.state = c.SMALL_TO_BIG
-                self.mario.in_transition_state = True
-                self.convert_mushrooms_to_fireflowers()
-            elif powerup.name == c.LIFE_MUSHROOM:
-                self.moving_score_list.append(
-                    score.Score(powerup.rect.right - self.viewport.x,
-                                powerup.rect.y,
-                                c.ONEUP))
+    def _handle_mario_enemy_contact(self, enemy):
+        """统一处理马里奥被敌人（含食人花/尖刺龟/跳跃红乌龟）侧面或不可踩踏部位撞击。"""
+        if self.mario.invincible:
+            setup.SFX['kick'].play()
+            self.game_info[c.SCORE] += 100
+            self.moving_score_list.append(
+                score.Score(self.mario.rect.right - self.viewport.x,
+                            self.mario.rect.y, 100))
+            enemy.kill()
+            enemy.start_death_jump(c.RIGHT)
+            self.sprites_about_to_die_group.add(enemy)
+            self._spawn_loot_at("enemy", enemy.rect.centerx, enemy.rect.top)
+        elif self.mario.big:
+            setup.SFX['pipe'].play()
+            self.mario.fire = False
+            self.mario.y_vel = -1
+            self.mario.state = c.BIG_TO_SMALL
+            self.convert_fireflowers_to_mushrooms()
+        elif self.mario.hurt_invincible:
+            pass
+        else:
+            self.mario.start_death_jump(self.game_info)
+            self.state = c.FROZEN
 
-                self.game_info[c.LIVES] += 1
-                setup.SFX['one_up'].play()
-            elif powerup.name == c.FIREFLOWER:
-                setup.SFX['powerup'].play()
-                self.game_info[c.SCORE] += 1000
-                self.moving_score_list.append(
-                    score.Score(self.mario.rect.centerx - self.viewport.x,
-                                self.mario.rect.y, 1000))
+    def _collect_powerup(self, powerup):
+        """统一处理马里奥拾取道具逻辑；小马里奥拾取火焰花立即直接变身火焰形态。"""
+        if powerup.name == c.STAR:
+            setup.SFX['powerup'].play()
+            self.game_info[c.SCORE] += 1000
+            self.moving_score_list.append(
+                score.Score(self.mario.rect.centerx - self.viewport.x,
+                            self.mario.rect.y, 1000))
+            self.mario.invincible = True
+            self.mario.invincible_start_timer = self.current_time
+        elif powerup.name == c.MUSHROOM:
+            setup.SFX['powerup'].play()
+            self.game_info[c.SCORE] += 1000
+            self.moving_score_list.append(
+                score.Score(self.mario.rect.centerx - self.viewport.x,
+                            self.mario.rect.y - 20, 1000))
+            self.mario.y_vel = -1
+            self.mario.state = c.SMALL_TO_BIG
+            self.mario.in_transition_state = True
+            self.convert_mushrooms_to_fireflowers()
+        elif powerup.name == c.LIFE_MUSHROOM:
+            self.moving_score_list.append(
+                score.Score(powerup.rect.right - self.viewport.x,
+                            powerup.rect.y,
+                            c.ONEUP))
+            self.game_info[c.LIVES] += 1
+            setup.SFX['one_up'].play()
+        elif powerup.name == c.FIREFLOWER:
+            setup.SFX['powerup'].play()
+            self.game_info[c.SCORE] += 1000
+            self.moving_score_list.append(
+                score.Score(self.mario.rect.centerx - self.viewport.x,
+                            self.mario.rect.y, 1000))
+            # 解除体型前置限制：无论大小马里奥拾取火焰花后均立即直接变身为火焰形态
+            self.mario.apply_fire_form()
+            self.mario.in_transition_state = False
+            self.convert_mushrooms_to_fireflowers()
 
-                if self.mario.big and self.mario.fire == False:
-                    self.mario.state = c.BIG_TO_FIRE
-                    self.mario.in_transition_state = True
-                elif self.mario.big == False:
-                    self.mario.state = c.SMALL_TO_BIG
-                    self.mario.in_transition_state = True
-                    self.convert_mushrooms_to_fireflowers()
-
-            if powerup.name != c.FIREBALL:
-                powerup.kill()
+        if powerup.name != c.FIREBALL:
+            powerup.kill()
 
 
     def convert_mushrooms_to_fireflowers(self):
-        """When Mario becomees big, converts all fireflower powerups to
-        mushroom powerups"""
+        """When Mario becomes big, converts mushroom powerups to fireflower powerups"""
         for brick in self.brick_group:
             if brick.contents == c.MUSHROOM:
                 brick.contents = c.FIREFLOWER
@@ -945,13 +1026,12 @@ class Level1(tools._State):
 
 
     def convert_fireflowers_to_mushrooms(self):
-        """When Mario becomes small, converts all mushroom powerups to
-        fireflower powerups"""
+        """When Mario becomes small, revert upgraded boxes but keep explicit FIREFLOWER boxes intact."""
         for brick in self.brick_group:
-            if brick.contents == c.FIREFLOWER:
+            if brick.contents == c.FIREFLOWER and not getattr(brick, "_explicit_fireflower", False):
                 brick.contents = c.MUSHROOM
         for coin_box in self.coin_box_group:
-            if coin_box.contents == c.FIREFLOWER:
+            if coin_box.contents == c.FIREFLOWER and not getattr(coin_box, "_explicit_fireflower", False):
                 coin_box.contents = c.MUSHROOM
 
 
@@ -1024,7 +1104,18 @@ class Level1(tools._State):
     def check_mario_y_collisions(self):
         """Checks for collisions when Mario moves along the y-axis"""
         ground_step_or_pipe = pg.sprite.spritecollideany(self.mario, self.ground_step_pipe_group)
+        moving_plat = None
+        if self.mario.y_vel >= 0:
+            for plat in self.moving_platform_group:
+                if pg.sprite.collide_rect(self.mario, plat) and (self.mario.rect.bottom - self.mario.y_vel) <= (plat.rect.top + 12):
+                    moving_plat = plat
+                    break
         enemy = pg.sprite.spritecollideany(self.mario, self.enemy_group)
+        if enemy is None:
+            for plant in self.piranha_group:
+                if plant.is_exposed() and pg.sprite.collide_rect(self.mario, plant):
+                    enemy = plant
+                    break
         shell = pg.sprite.spritecollideany(self.mario, self.shell_group)
         brick = self._pick_closest_y_target(self.brick_group)
         coin_box = self._pick_closest_y_target(self.coin_box_group)
@@ -1038,7 +1129,14 @@ class Level1(tools._State):
         elif brick:
             self.adjust_mario_for_y_brick_collisions(brick)
 
+        elif moving_plat is not None:
+            self.mario.y_vel = 0
+            self.mario.rect.bottom = moving_plat.rect.top
+            self.mario.state = c.WALK
+            self._mario_platform = moving_plat
+
         elif ground_step_or_pipe:
+            self._mario_platform = None
             self.adjust_mario_for_y_ground_pipe_collisions(ground_step_or_pipe)
 
         elif enemy:
@@ -1055,11 +1153,7 @@ class Level1(tools._State):
             self.adjust_mario_for_y_shell_collisions(shell)
 
         elif powerup:
-            if powerup.name == c.STAR:
-                setup.SFX['powerup'].play()
-                powerup.kill()
-                self.mario.invincible = True
-                self.mario.invincible_start_timer = self.current_time
+            self._collect_powerup(powerup)
 
         self.test_if_mario_is_falling()
 
@@ -1204,7 +1298,8 @@ class Level1(tools._State):
         self.mario.rect.y += 1
         test_collide_group = pg.sprite.Group(self.ground_step_pipe_group,
                                                  self.brick_group,
-                                                 self.coin_box_group)
+                                                 self.coin_box_group,
+                                                 self.moving_platform_group)
 
 
         if pg.sprite.spritecollideany(self.mario, test_collide_group) is None:
@@ -1226,20 +1321,30 @@ class Level1(tools._State):
 
     def adjust_mario_for_y_enemy_collisions(self, enemy):
         """Mario collisions with all enemies on the y-axis"""
+        # 食人花与尖刺龟不可踩踏：从上方落碰也触发标准受击逻辑
+        if not getattr(enemy, "can_stomp", True):
+            self._handle_mario_enemy_contact(enemy)
+            return
+
         if self.mario.y_vel > 0:
             setup.SFX['stomp'].play()
             self.game_info[c.SCORE] += 100
             self.moving_score_list.append(
                 score.Score(enemy.rect.centerx - self.viewport.x,
                             enemy.rect.y, 100))
-            enemy.state = c.JUMPED_ON
-            enemy.kill()
-            if enemy.name == c.GOOMBA:
-                enemy.death_timer = self.current_time
-                self.sprites_about_to_die_group.add(enemy)
-                self._spawn_loot_at("enemy", enemy.rect.centerx, enemy.rect.top)
-            elif enemy.name == c.KOOPA:
-                self.shell_group.add(enemy)
+
+            # 跳跃红乌龟首次踩踏：消除翅膀/跳跃能力变为普通行走红乌龟
+            if enemy.name == c.HOPPING_KOOPA and getattr(enemy, "has_wings", False):
+                enemy.strip_wings()
+            else:
+                enemy.state = c.JUMPED_ON
+                enemy.kill()
+                if enemy.name == c.GOOMBA:
+                    enemy.death_timer = self.current_time
+                    self.sprites_about_to_die_group.add(enemy)
+                    self._spawn_loot_at("enemy", enemy.rect.centerx, enemy.rect.top)
+                elif enemy.name in (c.KOOPA, c.HOPPING_KOOPA):
+                    self.shell_group.add(enemy)
 
             self.mario.rect.bottom = enemy.rect.top
             self.mario.state = c.JUMP
@@ -1269,7 +1374,25 @@ class Level1(tools._State):
 
     def adjust_enemy_position(self):
         """Moves all enemies along the x, y axes and check for collisions"""
-        for enemy in self.enemy_group:
+        for enemy in list(self.enemy_group):
+            if getattr(enemy, "stays_in_pipe", False):
+                continue
+            # 尖刺龟（Spiny）在平台边缘自动折返巡逻而不掉入深坑
+            if getattr(enemy, "turn_at_ledge", False) and enemy.state == c.WALK:
+                probe_x = enemy.rect.right + 4 if enemy.direction == c.RIGHT else enemy.rect.left - 4
+                probe_rect = pg.Rect(probe_x - 2, enemy.rect.bottom + 2, 4, 10)
+                has_floor = False
+                for grp in (self.ground_step_pipe_group, self.brick_group, self.coin_box_group, self.moving_platform_group):
+                    for sp in grp:
+                        if sp.rect.colliderect(probe_rect):
+                            has_floor = True
+                            break
+                    if has_floor:
+                        break
+                if not has_floor:
+                    enemy.direction = c.LEFT if enemy.direction == c.RIGHT else c.RIGHT
+                    enemy.set_velocity()
+
             enemy.rect.x += enemy.x_vel
             self.check_enemy_x_collisions(enemy)
 
@@ -1379,7 +1502,8 @@ class Level1(tools._State):
             enemy.rect.y += 1
             test_group = pg.sprite.Group(self.ground_step_pipe_group,
                                          self.coin_box_group,
-                                         self.brick_group)
+                                         self.brick_group,
+                                         self.moving_platform_group)
             if pg.sprite.spritecollideany(enemy, test_group) is None:
                 if enemy.state != c.JUMP:
                     enemy.state = c.FALL
@@ -1455,14 +1579,14 @@ class Level1(tools._State):
 
 
     def adjust_mushroom_position(self, mushroom):
-        """Moves mushroom along the x, y axes."""
+        """Moves mushroom along the x, y axes. Never cull by viewport left/right."""
         if mushroom.state != c.REVEAL:
             mushroom.rect.x += mushroom.x_vel
             self.check_mushroom_x_collisions(mushroom)
 
             mushroom.rect.y += mushroom.y_vel
             self.check_mushroom_y_collisions(mushroom)
-            self.delete_if_off_screen(mushroom)
+            self.delete_if_out_of_world(mushroom)
 
 
     def check_mushroom_x_collisions(self, mushroom):
@@ -1517,14 +1641,14 @@ class Level1(tools._State):
 
 
     def adjust_star_position(self, star):
-        """Moves invincible star along x, y axes and checks for collisions"""
+        """Moves invincible star along x, y axes. Never cull by viewport left/right."""
         if star.state == c.BOUNCE:
             star.rect.x += star.x_vel
             self.check_mushroom_x_collisions(star)
             star.rect.y += star.y_vel
             self.check_star_y_collisions(star)
             star.y_vel += star.gravity
-            self.delete_if_off_screen(star)
+            self.delete_if_out_of_world(star)
 
 
     def check_star_y_collisions(self, star):
@@ -1590,10 +1714,23 @@ class Level1(tools._State):
 
         collider = pg.sprite.spritecollideany(fireball, collide_group)
 
-        if collider:
-            fireball.kill()
-            self.sprites_about_to_die_group.add(fireball)
-            fireball.explode_transition()
+        enemy = pg.sprite.spritecollideany(fireball, self.enemy_group)
+        if enemy is None:
+            for plant in self.piranha_group:
+                if plant.is_exposed() and pg.sprite.collide_rect(fireball, plant):
+                    enemy = plant
+                    break
+        shell = pg.sprite.spritecollideany(fireball, self.shell_group)
+
+        if (collider or enemy or shell) and (fireball in self.powerup_group):
+            if enemy:
+                self.fireball_kill(fireball, enemy)
+            elif shell:
+                self.fireball_kill(fireball, shell)
+            else:
+                fireball.kill()
+                self.sprites_about_to_die_group.add(fireball)
+                fireball.explode_transition()
 
 
 
@@ -1607,6 +1744,11 @@ class Level1(tools._State):
 
         collider = pg.sprite.spritecollideany(fireball, collide_group)
         enemy = pg.sprite.spritecollideany(fireball, self.enemy_group)
+        if enemy is None:
+            for plant in self.piranha_group:
+                if plant.is_exposed() and pg.sprite.collide_rect(fireball, plant):
+                    enemy = plant
+                    break
         shell = pg.sprite.spritecollideany(fireball, self.shell_group)
 
         if collider and (fireball in self.powerup_group):
@@ -1646,12 +1788,16 @@ class Level1(tools._State):
         sprite.rect.y -= 1
 
 
+    def delete_if_out_of_world(self, entity):
+        """成长/消耗类道具（蘑菇/火焰花/无敌星）与战利品仅在掉坑或越出关卡世界边界时销毁。"""
+        if entity.rect.y > (c.SCREEN_HEIGHT + 100):
+            entity.kill()
+        elif entity.rect.right < 0 or entity.rect.left > self.level_rect.w:
+            entity.kill()
+
     def delete_if_off_screen(self, enemy):
         """支持双向自由镜头：仅当实体掉出屏幕底部深坑或超出关卡世界左右边界时才销毁。"""
-        if enemy.rect.y > (c.SCREEN_HEIGHT + 100):
-            enemy.kill()
-        elif enemy.rect.right < 0 or enemy.rect.left > self.level_rect.w:
-            enemy.kill()
+        self.delete_if_out_of_world(enemy)
 
 
     def check_flag(self):
@@ -1818,6 +1964,8 @@ class Level1(tools._State):
             self.flag_score.draw(self.level)
         self.powerup_group.draw(self.level)
         self.coin_group.draw(self.level)
+        self.moving_platform_group.draw(self.level)
+        self.piranha_group.draw(self.level)
         self.brick_group.draw(self.level)
         self.coin_box_group.draw(self.level)
         self.sprites_about_to_die_group.draw(self.level)
@@ -1977,8 +2125,9 @@ class Level1(tools._State):
                     "frame_index": int(box.frame_index),
                 })
 
-        enemies_state = [
-            {
+        enemies_state = []
+        for enemy in self.enemy_group:
+            entry = {
                 "name": enemy.name,
                 "x": int(enemy.rect.x),
                 "bottom": int(enemy.rect.bottom),
@@ -1987,7 +2136,26 @@ class Level1(tools._State):
                 "x_vel": float(enemy.x_vel),
                 "y_vel": float(enemy.y_vel),
             }
-            for enemy in self.enemy_group
+            if enemy.name == c.HOPPING_KOOPA:
+                entry["has_wings"] = bool(getattr(enemy, "has_wings", False))
+            enemies_state.append(entry)
+
+        for plant in self.piranha_group:
+            enemies_state.append({
+                "name": plant.name,
+                "x": int(plant.rect.x),
+                "bottom": int(plant.rect.bottom),
+                "direction": plant.direction,
+                "state": plant.state,
+                "x_vel": 0.0,
+                "y_vel": 0.0,
+                "pipe_index": int(plant.pipe_index),
+                "phase": str(plant.phase),
+                "offset_y": round(float(plant.offset_y), 2),
+            })
+
+        moving_platforms_state = [
+            plat.export_save_state() for plat in self.moving_platform_group
         ]
 
         shells_state = [
@@ -2051,6 +2219,7 @@ class Level1(tools._State):
                 "enemies": enemies_state,
                 "shells": shells_state,
                 "powerups": powerups_state,
+                "moving_platforms": moving_platforms_state,
                 "loot_items": loot_items_state,
             },
         }
@@ -2118,6 +2287,7 @@ class Level1(tools._State):
         self.setup_ground()
         self.setup_pipes()
         self.setup_steps()
+        self.setup_moving_platforms()
         self.setup_bricks()
         self.setup_coin_boxes()
         self.setup_flag_pole()
@@ -2170,19 +2340,54 @@ class Level1(tools._State):
             if cp.spawn_index in triggered_set:
                 cp.kill()
 
-        # 4. 重建当前活跃敌人、龟壳与道具
+        # 4. 重建当前活跃敌人、食人花、移动平台、龟壳与道具
+        self.piranha_group.empty()
+        sorted_pipes = sorted(self.pipe_group.sprites(), key=lambda sp: sp.rect.x)
         for e_data in level_data["enemies"]:
-            if e_data["name"] == c.KOOPA:
-                enemy = enemies.Koopa(y=int(e_data["bottom"]), x=int(e_data["x"]), direction=e_data.get("direction", c.LEFT))
-            else:
-                enemy = enemies.Goomba(y=int(e_data["bottom"]), x=int(e_data["x"]), direction=e_data.get("direction", c.LEFT))
+            ename = e_data["name"]
+            if ename == c.PIRANHA_PLANT:
+                pidx = int(e_data.get("pipe_index", -1))
+                if 0 <= pidx < len(sorted_pipes):
+                    ps = sorted_pipes[pidx]
+                    plant = enemies.PiranhaPlant(
+                        pipe_centerx=ps.rect.centerx,
+                        pipe_top=ps.rect.top,
+                        pipe_width=ps.rect.width,
+                        pipe_index=pidx,
+                    )
+                    plant.phase = str(e_data.get("phase", enemies.PiranhaPlant.PHASE_HIDDEN))
+                    plant.offset_y = max(0.0, min(float(plant.plant_h), float(e_data.get("offset_y", plant.plant_h))))
+                    plant.phase_timer = current_time
+                    self.piranha_group.add(plant)
+                continue
+            enemy = self._create_enemy(
+                ename,
+                y_bottom=int(e_data["bottom"]),
+                x=int(e_data["x"]),
+                direction=e_data.get("direction", c.LEFT),
+            )
+            if ename == c.HOPPING_KOOPA and not bool(e_data.get("has_wings", True)):
+                enemy.strip_wings()
             enemy.state = e_data.get("state", c.WALK)
             enemy.x_vel = float(e_data.get("x_vel", enemy.x_vel))
             enemy.y_vel = float(e_data.get("y_vel", 0))
             self.enemy_group.add(enemy)
 
+        plat_map = {
+            int(p["platform_index"]): p
+            for p in level_data.get("moving_platforms", [])
+            if isinstance(p, dict) and "platform_index" in p
+        }
+        for plat in self.initial_moving_platforms:
+            if plat.platform_index in plat_map:
+                plat.restore_save_state(plat_map[plat.platform_index])
+
         for s_data in level_data["shells"]:
-            shell = enemies.Koopa(y=int(s_data["bottom"]), x=int(s_data["x"]), direction=s_data.get("direction", c.LEFT))
+            sname = s_data.get("name", c.KOOPA)
+            if sname == c.HOPPING_KOOPA:
+                shell = enemies.HoppingKoopa(y=int(s_data["bottom"]), x=int(s_data["x"]), direction=s_data.get("direction", c.LEFT), has_wings=False)
+            else:
+                shell = enemies.Koopa(y=int(s_data["bottom"]), x=int(s_data["x"]), direction=s_data.get("direction", c.LEFT))
             shell.jumped_on()
             shell.image = shell.frames[shell.frame_index]
             shell.rect.x = int(s_data["x"])

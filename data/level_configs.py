@@ -86,18 +86,23 @@ LEVEL_1_1 = {
         (685, 365, c.COIN), (901, 365, c.MUSHROOM), (987, 365, c.COIN), (943, 193, c.COIN),
         (3342, 365, c.MUSHROOM), (4030, 193, c.COIN), (4544, 365, c.COIN), (4672, 365, c.COIN),
         (4672, 193, c.MUSHROOM), (4800, 365, c.COIN), (5531, 193, c.COIN), (7288, 365, c.COIN),
+        # 显式火焰花宝箱：小马里奥顶出后直接拾取变身火焰形态，应对后半段尖刺龟与食人花
+        (2160, 365, c.FIREFLOWER),
     ],
+    # 食人花仅挂载在非撤离水管索引上（摸金撤离点固定为第 3/5 根水管，即索引 2 与 4）
+    "piranha_plants": [3, 5],
+    "moving_platforms": [],
     "enemies": [
         (510, [(c.GOOMBA, GROUND_Y)]),
         (1400, [(c.GOOMBA, GROUND_Y)]),
         (1740, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
         (3080, [(c.GOOMBA, 193), (c.GOOMBA, 193)]),
-        (3750, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (4150, [(c.KOOPA, GROUND_Y)]),
+        (3750, [(c.GOOMBA, GROUND_Y), (c.HOPPING_KOOPA, GROUND_Y)]),
+        (4150, [(c.KOOPA, GROUND_Y), (c.SPINY, GROUND_Y)]),
         (4470, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (4950, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (5100, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (6800, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
+        (4950, [(c.HOPPING_KOOPA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
+        (5100, [(c.SPINY, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
+        (6800, [(c.HOPPING_KOOPA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
     ],
     "extra_checkpoints": [
         (2740, "secret_mushroom", 360, 40, 12),
@@ -140,11 +145,14 @@ LEVEL_1_2 = {
         (4760, 452, 83, 86),
     ],
     "steps": (
-        # 地下入口与中段错落石台
+        # 地下入口与中段错落石台 + 双层分岔暗道岩层（上层藏高价值宝箱/火焰花）
         [(620, 495, 86, 48), (748, 452, 86, 91)]
+        + [(1040, 235, 320, 26), (1440, 195, 220, 26)]   # 前段上层暗道夹层
         + _stair_up(2520, GROUND_Y, 3)
+        + [(2920, 240, 360, 26), (3360, 200, 220, 26)]   # 中段上层藏宝连廊
         + _stair_up(3860, GROUND_Y, 2)
         + _stair_down(4000, GROUND_Y, 2)
+        + [(4420, 235, 280, 26)]                         # 后段上层补给石廊
         + _stair_up(5340, GROUND_Y, 6)
         + [(5833, 495, 43, 48)]
     ),
@@ -153,12 +161,12 @@ LEVEL_1_2 = {
         (380, 365, None), (423, 365, None), (466, 365, None), (552, 365, c.SIXCOINS),
         # 问号密室上层连廊
         (1080, 365, None), (1123, 365, None), (1166, 365, None), (1209, 365, None),
-        (1123, 210, None), (1166, 210, None), (1209, 210, None), (1252, 210, c.STAR),
+        (1123, 145, None), (1166, 145, None), (1209, 145, c.STAR),
         # 第一段深坑上方空中平台砖
         (1775, 410, None), (1818, 410, None),
         # 中段洞穴双层藏宝砖
         (2960, 365, None), (3003, 365, None), (3089, 365, None),
-        (3003, 210, None), (3046, 210, None), (3089, 210, None), (3132, 210, None),
+        (3003, 145, None), (3046, 145, c.SIXCOINS), (3089, 145, None),
         # 后段伏击区高空补给砖
         (3640, 410, None), (3683, 410, None),
         (4480, 365, None), (4523, 365, c.SIXCOINS), (4566, 365, None),
@@ -167,27 +175,36 @@ LEVEL_1_2 = {
     "coin_boxes": [
         (337, 365, c.MUSHROOM),
         (509, 365, c.COIN),
-        (1080, 210, c.COIN),
-        (1295, 210, c.COIN),
+        (1080, 145, c.FIREFLOWER),       # 上层暗道显式火焰花
+        (1520, 115, c.COIN),
         (2020, 365, c.COIN),
-        (2320, 365, c.MUSHROOM),
+        (2320, 365, c.FIREFLOWER),       # 中段显式火焰花
         (3046, 365, c.COIN),
-        (3175, 210, c.COIN),
+        (3175, 145, c.COIN),
+        (3440, 115, c.MUSHROOM),
         (3940, 260, c.MUSHROOM),
         (4160, 365, c.COIN),
+        (4520, 145, c.COIN),
         (4609, 365, c.COIN),
+    ],
+    # 非撤离水管索引 0, 1, 3, 5 布置食人花（严格避开 2 与 4 撤离水管）
+    "piranha_plants": [0, 1, 3, 5],
+    # 短距垂直升降平台，衔接地下双层路线
+    "moving_platforms": [
+        {"x": 865, "y": 280, "width": 84, "height": 18, "axis": "y", "travel": 135, "speed": 1.3},
+        {"x": 2790, "y": 275, "width": 84, "height": 18, "axis": "y", "travel": 140, "speed": 1.4},
     ],
     "enemies": [
         (320, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (780, [(c.KOOPA, GROUND_Y)]),
-        (1180, [(c.GOOMBA, GROUND_Y), (c.KOOPA, GROUND_Y)]),
-        (1650, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
+        (780, [(c.KOOPA, GROUND_Y), (c.SPINY, GROUND_Y)]),
+        (1180, [(c.GOOMBA, GROUND_Y), (c.SPINY, GROUND_Y)]),
+        (1650, [(c.GOOMBA, GROUND_Y), (c.HOPPING_KOOPA, GROUND_Y)]),
         (2100, [(c.KOOPA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (2680, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (3120, [(c.KOOPA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (3560, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y), (c.KOOPA, GROUND_Y)]),
-        (4220, [(c.KOOPA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (4680, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
+        (2680, [(c.SPINY, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
+        (3120, [(c.HOPPING_KOOPA, GROUND_Y), (c.SPINY, 240)]),
+        (3560, [(c.GOOMBA, GROUND_Y), (c.SPINY, GROUND_Y), (c.KOOPA, GROUND_Y)]),
+        (4220, [(c.HOPPING_KOOPA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
+        (4680, [(c.SPINY, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
     ],
     "extra_checkpoints": [],
 }
@@ -232,7 +249,11 @@ LEVEL_1_3 = {
     "steps": (
         [(1310, 452, 43, 45), (1353, 409, 43, 88)]
         + [(2020, 387, 43, 45), (2063, 344, 43, 88)]
+        + [(1620, 305, 160, 24)]                    # 前段浮空岛屿
+        + [(3180, 315, 150, 24)]                    # 中段浮空跳台
         + [(3540, 367, 43, 45), (3583, 324, 43, 88), (3626, 367, 43, 45)]
+        + [(4020, 295, 170, 24)]                    # 高空奖励浮岛
+        + [(4810, 355, 150, 24)]                    # 后段高空跳台
         + _stair_up(5750, GROUND_Y, 7)
         + [(6233, 495, 43, 48)]
     ),
@@ -243,31 +264,44 @@ LEVEL_1_3 = {
         (1960, 260, None), (2003, 260, None), (2046, 260, c.STAR), (2089, 260, None),
         (2780, 325, None), (2823, 325, None), (2866, 325, None),
         (3490, 240, None), (3533, 240, c.SIXCOINS), (3576, 240, None), (3619, 240, None),
+        (4050, 195, None), (4093, 195, c.SIXCOINS), (4136, 195, None),
         (4310, 310, None), (4353, 310, None), (4439, 310, None),
         (5120, 365, None), (5163, 365, None), (5206, 365, None),
     ],
     "coin_boxes": [
-        (377, 365, c.MUSHROOM),
+        (377, 365, c.FIREFLOWER),        # 开局显式火焰花，方便高空狙击跳跃红乌龟与尖刺龟
         (506, 365, c.COIN),
         (1580, 325, c.COIN),
+        (1680, 200, c.COIN),
         (2132, 260, c.MUSHROOM),
         (2823, 180, c.COIN),
-        (3750, 240, c.MUSHROOM),
+        (3235, 210, c.COIN),
+        (3750, 240, c.FIREFLOWER),
         (3860, 240, c.COIN),
+        (4093, 195, c.COIN),
         (4396, 310, c.COIN),
         (4720, 310, c.COIN),
+        (4865, 250, c.STAR),
         (5249, 365, c.MUSHROOM),
+    ],
+    # 食人花仅放非撤离水管（避开索引 2 与 4）
+    "piranha_plants": [1, 3],
+    # 3 段水平/垂直移动平台，打造立体空中跑酷
+    "moving_platforms": [
+        {"x": 1730, "y": 385, "width": 88, "height": 18, "axis": "x", "travel": 115, "speed": 1.6},
+        {"x": 2545, "y": 360, "width": 88, "height": 18, "axis": "y", "travel": 115, "speed": 1.5},
+        {"x": 4050, "y": 430, "width": 94, "height": 18, "axis": "x", "travel": 135, "speed": 1.9},
     ],
     "enemies": [
         (300, [(c.GOOMBA, GROUND_Y)]),
-        (920, [(c.KOOPA, 495), (c.GOOMBA, 495)]),
-        (1550, [(c.GOOMBA, 430), (c.KOOPA, 430)]),
-        (2180, [(c.KOOPA, 495), (c.GOOMBA, 495)]),
-        (2940, [(c.KOOPA, 410), (c.GOOMBA, 410), (c.GOOMBA, 410)]),
-        (3680, [(c.GOOMBA, 480), (c.KOOPA, 480)]),
-        (4380, [(c.KOOPA, 480), (c.GOOMBA, 480)]),
-        (4920, [(c.GOOMBA, GROUND_Y), (c.GOOMBA, GROUND_Y)]),
-        (5420, [(c.KOOPA, GROUND_Y)]),
+        (920, [(c.HOPPING_KOOPA, 495), (c.SPINY, 495)]),
+        (1550, [(c.SPINY, 430), (c.HOPPING_KOOPA, 430)]),
+        (2180, [(c.KOOPA, 495), (c.SPINY, 495)]),
+        (2940, [(c.HOPPING_KOOPA, 410), (c.SPINY, 410), (c.GOOMBA, 410)]),
+        (3680, [(c.SPINY, 480), (c.HOPPING_KOOPA, 480)]),
+        (4380, [(c.HOPPING_KOOPA, 480), (c.SPINY, 480)]),
+        (4920, [(c.GOOMBA, GROUND_Y), (c.HOPPING_KOOPA, GROUND_Y)]),
+        (5420, [(c.SPINY, GROUND_Y)]),
     ],
     "extra_checkpoints": [],
 }
